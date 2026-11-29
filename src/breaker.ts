@@ -2,11 +2,8 @@
 export type Permit = "closed" | "trial";
 
 /**
- * Counts calls, not attempts. One client owns one breaker.
- *
- * A call whose deadline ran out, or whose last attempt timed out, failed to connect, or
- * got a 5xx, adds one, unless that 5xx carries `P-003`. Any other call that got an answer
- * resets the count. A call that sent nothing never reaches the breaker.
+ * Counts calls, not attempts. One client owns one breaker. `record` adds one when `failed`
+ * is true and resets the count when it is false.
  */
 export class CircuitBreaker {
   readonly #threshold: number;

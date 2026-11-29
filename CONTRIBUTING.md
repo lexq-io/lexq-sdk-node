@@ -7,8 +7,8 @@ in the LexQ SDK specification, copied in [spec/SPEC.md](spec/SPEC.md), and
 - Unit and contract tests use a fake server. A change to how a call is sent or read
   also gets one real call against a live tenant before it lands. Outputs pasted into
   the README or comments come from a real run, and the pull request says which run.
-- Sanitize pasted output. API keys, tenant IDs, and user IDs become placeholders.
-  Apart from those, decision payloads stay exactly as they came back.
+- Sanitize pasted output. API keys, tenant IDs, user IDs, and personal data become
+  placeholders. Apart from those, decision payloads stay exactly as they came back.
 - Response types list only the fields LexQ sends, taken from the Execution API
   reference and a real response. The package's own result adds only `source`, and
   derives no field from LexQ's.

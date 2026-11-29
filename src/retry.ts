@@ -19,10 +19,7 @@ export function backoff(failedAttempts: number, random: () => number = Math.rand
   return within(range, random);
 }
 
-/**
- * The wait after `I-002`. The request holding the key can run for seconds, so a backoff's
- * short waits would only get `I-002` again.
- */
+/** The wait after `I-002`, which is longer than a backoff. */
 export function keyInUseWait(random: () => number = Math.random): number {
   return within(KEY_IN_USE_WAIT, random);
 }

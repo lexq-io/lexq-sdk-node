@@ -101,9 +101,10 @@ lists the keys a request must send, and what happens when a `MUTATE_FACT` target
 `null`.
 
 By default a call has a 15-second deadline and 10 seconds per attempt. Set `timeoutMs`
-lower for a request that cannot wait that long. LexQ still finishes and bills a decision
-that the deadline cut off. If it succeeded, repeating the call within 24 hours with the
-`idempotencyKey` from the error returns it instead of running it again.
+lower for a request that cannot wait that long. When the deadline cuts off a call after
+its request was sent, LexQ may still finish and bill the decision. If it succeeded,
+repeating the call within 24 hours with the `idempotencyKey` from the error returns it
+instead of running it again.
 [Retrying a Failed Call](https://docs.lexq.io/api/execution#retrying-a-failed-call) says
 what a repeat gets otherwise.
 
