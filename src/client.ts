@@ -254,8 +254,9 @@ function waitBeforeRetry(outcome: AttemptOutcome, failedAttempts: number): numbe
 }
 
 /**
- * A call adds one to the breaker when LexQ could not be reached or answered with a 5xx. A 5xx
- * that carries `P-003` does not add one: LexQ answered, and one rule's action failed.
+ * A call adds one to the breaker when it ends with `deadline`, `timeout`, or `connection`,
+ * or with a 5xx. A 5xx that carries `P-003` does not add one: LexQ answered, and one rule's
+ * action failed.
  */
 function countsAgainstBreaker(error: LexqError): boolean {
   if (error.reason !== "response") {

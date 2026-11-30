@@ -55,6 +55,10 @@ const counted: [string, () => Promise<{ client: LexqClient; close: () => Promise
       close: async () => {},
     };
   }],
+  ["a connection that breaks before LexQ answers", async () => {
+    const lexq = await startFakeLexq(reply.drop());
+    return { client: clientFor(lexq, { breaker: { threshold: 1 } }), close: () => lexq.close() };
+  }],
   ["500 with a code other than P-003", async () => {
     const lexq = await startFakeLexq(reply.error(500, "C-004"));
     return { client: clientFor(lexq, { breaker: { threshold: 1 } }), close: () => lexq.close() };
