@@ -92,6 +92,24 @@ test("trafficKey stays where the caller put it", async (t) => {
   assert.equal(lexq.received[1]?.body, '{"facts":{"trafficKey":"user-7"}}');
 });
 
+test("an unpaired surrogate in a property name or a value goes out as a \\uXXXX escape, at every level", async (t) => {
+  const lexq = await startFakeLexq(reply.decision());
+  t.after(() => lexq.close());
+  const high = String.fromCharCode(0xd800);
+  const low = String.fromCharCode(0xdc00);
+  decisionOf(
+    await clientFor(lexq).execute("group-1", {
+      facts: { [`k${high}`]: `v${low}`, profile: { [`${low}k`]: [{ [`n${high}`]: high }] } },
+      contexts: { [`c${low}`]: { [`d${high}`]: low } },
+      fallback: fallbackValue,
+    }),
+  );
+  assert.equal(
+    lexq.received[0]?.body,
+    String.raw`{"facts":{"k\ud800":"v\udc00","profile":{"\udc00k":[{"n\ud800":"\ud800"}]}},"contexts":{"c\udc00":{"d\ud800":"\udc00"}}}`,
+  );
+});
+
 /**
  * Runs `body`, which must be synchronous, with the given globals defined, and puts back what
  * was there before when it returns or throws.

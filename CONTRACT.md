@@ -1,6 +1,6 @@
 # Client contract
 
-`@lexq/sdk` follows v0.1.0 of the LexQ SDK specification. The specification's version
+`@lexq/sdk` follows v0.1.1 of the LexQ SDK specification. The specification's version
 numbers are separate from this package's. [spec/SPEC.md](spec/SPEC.md) is an unchanged copy
 of that version and says what the client must do when it calls LexQ. This file lists
 where the client does not yet do what that version says, and it maps the specification
@@ -38,6 +38,10 @@ Until an item is closed, the client does what the item says instead.
     message without being made one line or cut to length.
 - **Keys that are not strings** ([Errors](spec/SPEC.md#errors)): a symbol key in `facts`
   or `contexts` is left out of the request instead of failing the call as `invalid_input`.
+- **Text of a `JSON.rawJSON` value**
+  ([Sending a request](spec/SPEC.md#sending-a-request)): an unpaired surrogate that the
+  text holds as a character, not as a `\uXXXX` escape, goes out as U+FFFD, because the
+  client writes the text unchanged and sends the body as UTF-8.
 - **Nesting through `toJSON`** ([LexQ limits](spec/SPEC.md#lexq-limits)): an object with a
   `toJSON` method counts as a level even when `toJSON` returns a string, as a `Date`'s
   does, and a list or object that `toJSON` returns is counted one level deeper than it is.
@@ -79,4 +83,4 @@ Until an item is closed, the client does what the item says instead.
 | Which collections it refuses because it cannot rely on their order | Every object in the facts or contexts that is neither a plain object nor an array, such as a `Set` or a `Map`, fails the call as `invalid_input`, unless it has a `toJSON` method, whose result goes out instead |
 | Which key names could change how its own objects behave or which types its parser creates, and how it keeps them ordinary keys | `__proto__` and `toJSON`. The parser and the decision define every key LexQ sends as an own property, so `__proto__` never sets a prototype. The request is written from each object's own enumerable string keys. A `toJSON` method on an object in the facts or contexts is called, as `JSON.stringify` does, and a `toJSON` key whose value is not a function goes out as an ordinary key |
 | How one client is shared across concurrent calls | One client serves any number of concurrent calls. Its breaker counts that client's calls only and updates its count synchronously, so concurrent calls share one count. Create one client for a service and reuse it |
-| Any rule that only its language has | A key whose value is `undefined` is left out, as `JSON.stringify` does, and `undefined` or a missing element in a list fails the call as `invalid_input`. A bigint goes out as an integer, and a `JSON.rawJSON` value as its text. `timeoutMs`, `attemptTimeoutMs`, and `breaker.cooldownMs` take at most 2,147,483,647 ms, the longest delay a Node.js timer runs. A group ID that holds an unpaired surrogate is a programming error, because a URL cannot carry it |
+| Any rule that only its language has | A key whose value is `undefined` is left out, as `JSON.stringify` does, and `undefined` or a missing element in a list fails the call as `invalid_input`. A bigint goes out as an integer, and a `JSON.rawJSON` value as its text. `timeoutMs`, `attemptTimeoutMs`, and `breaker.cooldownMs` take at most 2,147,483,647 ms, the longest delay a Node.js timer runs |

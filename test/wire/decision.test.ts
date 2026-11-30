@@ -150,6 +150,14 @@ test("a layer, the contexts, or a trace list that LexQ sends as null is empty", 
   assert.deepEqual(decision.decisionTraces, []);
 });
 
+test("an unpaired surrogate that LexQ returns as an escape comes back as that surrogate, at every level", async () => {
+  const decision = await decide(
+    String.raw`{"traceId":"t",${CALL_FIELDS},"inputFacts":{"a":"x\uD800y","b":{"c":["\uDC00"]}},"inputContexts":{"d":"\uDBFF"},"mutatedFacts":{},"generatedVariables":{}}`,
+  );
+  assert.deepEqual(decision.inputFacts, { a: `x${String.fromCharCode(0xd800)}y`, b: { c: [String.fromCharCode(0xdc00)] } });
+  assert.deepEqual(decision.inputContexts, { d: String.fromCharCode(0xdbff) });
+});
+
 test("a fact named __proto__ stays a fact and changes no prototype", async () => {
   const decision = await decide(
     `{"traceId":"t",${CALL_FIELDS},"inputFacts":{"__proto__":{"polluted":true}},"mutatedFacts":{},"generatedVariables":{}}`,
