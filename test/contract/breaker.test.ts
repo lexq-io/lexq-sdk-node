@@ -19,6 +19,8 @@ import { spec } from "../support/spec.ts";
 
 const { breakerThreshold, maxAttempts } = spec.defaults;
 const failing = { facts: {}, retry: false, fallback: fallbackValue } as const;
+// A deadline this short runs out before the first attempt, so the call sends nothing.
+const noTime = { ...failing, timeoutMs: Number.MIN_VALUE } as const;
 
 test("the breaker is on by default and opens at its threshold, so calls skip the network", async (t) => {
   const lexq = await startFakeLexq(reply.unavailable());
@@ -112,6 +114,9 @@ test("a call that sends nothing leaves the count alone", async (t) => {
   await client.execute("group-1", failing);
   assert.equal(lexqErrorOf(await client.execute("group-1", { ...failing, facts: { amount: Number.NaN } })).reason, "invalid_input");
   assert.equal(lexqErrorOf(await client.execute("group-1", { ...failing, idempotencyKey: "" })).reason, "invalid_input");
+  const early = lexqErrorOf(await client.execute("group-1", noTime));
+  assert.equal(early.reason, "deadline");
+  assert.deepEqual(early.attempts, []);
   await client.execute("group-1", failing);
   assert.equal(lexqErrorOf(await client.execute("group-1", failing)).reason, "breaker_open");
   assert.equal(lexq.received.length, 2);
@@ -149,6 +154,17 @@ test("a trial that fails opens the breaker again", async (t) => {
   await sleep(200);
   decisionOf(await client.execute("group-1", failing));
   assert.equal(lexq.received.length, 3);
+});
+
+test("a call that sends nothing leaves the trial to the next call", async (t) => {
+  const lexq = await startFakeLexq(reply.unavailable(), reply.decision());
+  t.after(() => lexq.close());
+  const client = clientFor(lexq, { breaker: { threshold: 1, cooldownMs: 150 } });
+  await client.execute("group-1", failing);
+  await sleep(200);
+  assert.equal(lexqErrorOf(await client.execute("group-1", noTime)).reason, "deadline");
+  decisionOf(await client.execute("group-1", failing));
+  assert.equal(lexq.received.length, 2);
 });
 
 test("each client has its own breaker", async (t) => {

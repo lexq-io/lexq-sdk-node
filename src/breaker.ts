@@ -47,7 +47,10 @@ export class CircuitBreaker {
     }
   }
 
-  /** Releases a trial whose call threw instead of ending, so the next call can be the trial. */
+  /**
+   * Frees the permit of a call that sent nothing or threw, without changing the count. A
+   * trial it held goes to the next call.
+   */
   release(permit: Permit): void {
     if (permit === "trial") {
       this.#trialRunning = false;

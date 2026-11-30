@@ -1,5 +1,6 @@
 // spec/SPEC.md, Wire: sending a request.
 import assert from "node:assert/strict";
+import { createServer, type AddressInfo, type Socket } from "node:net";
 import { inspect } from "node:util";
 import { test } from "node:test";
 import { LexqClient } from "../../src/index.ts";
@@ -248,4 +249,41 @@ test("an error never carries a fact value", async (t) => {
   const error = lexqErrorOf(await clientFor(lexq, { retry: false }).execute("group-1", { facts, fallback: fallbackValue }));
   const shown = `${inspect(error, { depth: 10 })} ${JSON.stringify(error)}`;
   assert.doesNotMatch(shown, /secret\.person|987654321/);
+});
+
+test("an error never carries a response body", async (t) => {
+  const marker = "body-marker-5d1c";
+  // What comes back is not HTTP, so the call ends with the reason `connection`.
+  const sockets = new Set<Socket>();
+  const notHttp = createServer((socket) => {
+    sockets.add(socket);
+    socket.on("error", () => {});
+    socket.end(`NOT HTTP ${marker}\r\n\r\n`);
+  });
+  await new Promise<void>((resolve) => notHttp.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    // fetch does not close its end of the connection right away, and `close` waits for every
+    // connection to end.
+    for (const socket of sockets) {
+      socket.destroy();
+    }
+    return new Promise<void>((resolve) => notHttp.close(() => resolve()));
+  });
+  const { port } = notHttp.address() as AddressInfo;
+  // What comes back is HTTP but not JSON, so the call ends with the reason `response`.
+  const lexq = await startFakeLexq(reply.text(502, `<html>${marker}</html>`));
+  t.after(() => lexq.close());
+  const errors = [
+    lexqErrorOf(
+      await new LexqClient({ apiKey: TEST_API_KEY, baseUrl: `http://127.0.0.1:${port}`, retry: false }).execute("group-1", {
+        facts: {},
+        fallback: fallbackValue,
+      }),
+    ),
+    lexqErrorOf(await clientFor(lexq, { retry: false }).execute("group-1", { facts: {}, fallback: fallbackValue })),
+  ];
+  assert.deepEqual(errors.map((error) => error.reason), ["connection", "response"]);
+  for (const error of errors) {
+    assert.doesNotMatch(`${inspect(error, { depth: 10 })} ${JSON.stringify(error)}`, new RegExp(marker));
+  }
 });

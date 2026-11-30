@@ -56,8 +56,7 @@ Until an item is closed, the client does what the item says instead.
     top-level key in `facts` gets that answer
     ([Returning a decision](spec/SPEC.md#returning-a-decision)).
 - **Tests** ([Tests](spec/SPEC.md#tests)): no test yet covers an attempt that times out
-  while the body is arriving, a call that fails before sending and so leaves the breaker's
-  trial to the next call, sending a `Decimal` with an exponent, a group ID with a space,
+  while the body is arriving, sending a `Decimal` with an exponent, a group ID with a space,
   removing the spaces at either end of LexQ's `message`, or `null` in an enum field. No
   test yet checks that the client uses the default breaker cool-down, reads a response
   body exactly as large as the default limit, keeps an `errorCode` exactly as long as its
