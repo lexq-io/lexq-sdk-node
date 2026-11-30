@@ -36,10 +36,10 @@ export interface Attempt {
 /**
  * What the fallback receives when a call could not get LexQ's decision.
  *
- * It never carries the API key, the facts, or a response body. Keep `idempotencyKey`
- * to repeat the call: if LexQ finished the decision and it succeeded, a repeat with that
- * key within 24 hours returns it instead of running it again. What a repeat gets
- * otherwise: https://docs.lexq.io/api/execution#retrying-a-failed-call
+ * It never carries the API key, a value from the facts or contexts, or a raw response
+ * body. Keep `idempotencyKey` to repeat the call: if LexQ finished the decision and it
+ * succeeded, a repeat with that key within 24 hours returns it instead of running it
+ * again. What a repeat gets otherwise: https://docs.lexq.io/api/execution#retrying-a-failed-call
  */
 export class LexqError extends Error {
   override readonly name = "LexqError";

@@ -151,7 +151,13 @@ export class LexqClient {
       this.#breaker?.release(permit);
       throw error;
     }
-    this.#breaker?.record(permit, ending instanceof LexqError && countsAgainstBreaker(ending), performance.now());
+    if (ending instanceof LexqError && ending.attempts.length === 0) {
+      // The deadline ran out before the first attempt. A call that sent nothing leaves the
+      // count as it was, and the trial to the next call.
+      this.#breaker?.release(permit);
+    } else {
+      this.#breaker?.record(permit, ending instanceof LexqError && countsAgainstBreaker(ending), performance.now());
+    }
     return ending instanceof LexqError ? settle(fallback, ending) : ending;
   }
 
@@ -254,9 +260,9 @@ function waitBeforeRetry(outcome: AttemptOutcome, failedAttempts: number): numbe
 }
 
 /**
- * A call adds one to the breaker when it ends with `deadline`, `timeout`, or `connection`,
- * or with a 5xx. A 5xx that carries `P-003` does not add one: LexQ answered, and one rule's
- * action failed.
+ * A call that made an attempt adds one to the breaker when it ends with `deadline`,
+ * `timeout`, or `connection`, or with a 5xx. A 5xx that carries `P-003` does not add one:
+ * LexQ answered, and one rule's action failed.
  */
 function countsAgainstBreaker(error: LexqError): boolean {
   if (error.reason !== "response") {
@@ -295,11 +301,12 @@ function failure(
         idempotencyKey,
       });
     case "connection":
+      // The error that ended the attempt is not kept as `cause`: when what came back is not
+      // valid HTTP, that error's cause chain holds the bytes, which a `LexqError` never carries.
       return new LexqError(connectionMessage(outcome.cause), {
         reason: "connection",
         attempts,
         idempotencyKey,
-        cause: outcome.cause,
       });
     case "response":
       return new LexqError(outcome.message, {
