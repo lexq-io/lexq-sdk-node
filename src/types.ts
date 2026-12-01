@@ -9,8 +9,8 @@ export type Facts = { readonly [key: string]: FactValue };
 
 /**
  * A fact value to send. A number goes out as JavaScript writes it, a bigint and a
- * {@link Decimal} with every digit. A string stays a string, and a fact whose type is
- * NUMBER rejects `"150000"` with `P-060`.
+ * {@link Decimal} with every digit. A string stays a string, and when an enabled rule reads
+ * a fact registered as NUMBER, LexQ can answer `"150000"` with `400` (`P-060`).
  */
 export type InputFactValue =
   | string
@@ -81,7 +81,9 @@ export interface ExecuteOptions<T> {
   /**
    * The `Idempotency-Key` for this call, sent unchanged on every attempt. Without one, the
    * client generates a UUID for the call. LexQ accepts up to 255 characters and stores the
-   * key with the execution, so hash a long ID, and keep personal data out of it.
+   * key with the execution, so hash a long ID, and keep personal data out of it. The client
+   * refuses a key that is not printable ASCII or has a space at either end, so hash a
+   * non-ASCII ID too.
    */
   readonly idempotencyKey?: string | undefined;
   /**

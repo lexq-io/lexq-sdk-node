@@ -1,6 +1,6 @@
 # Client contract
 
-`@lexq/sdk` follows v0.1.1 of the LexQ SDK specification. The specification's version
+`@lexq/sdk` follows v0.1.2 of the LexQ SDK specification. The specification's version
 numbers are separate from this package's. [spec/SPEC.md](spec/SPEC.md) is an unchanged copy
 of that version and says what the client must do when it calls LexQ. This file lists
 where the client does not yet do what that version says, and it maps the specification
@@ -50,15 +50,6 @@ Until an item is closed, the client does what the item says instead.
   ([Returning a decision](spec/SPEC.md#returning-a-decision)): the client passes `null`
   and any value through, but the type definitions declare `RuleAction.type`,
   `DecisionTrace.status`, and `DecisionTrace.reasonCode` as `string`, without `null`.
-- **Documentation:**
-  - It does not yet say to make `trafficKey` a surrogate key or a keyed hash, never an
-    email address or a phone number, or to hash a non-ASCII ID before using it as an
-    idempotency key ([Sending a request](spec/SPEC.md#sending-a-request)).
-  - It says a NUMBER fact rejects a string with `P-060`, though LexQ can answer that way
-    only when an enabled rule reads the fact ([Numbers](spec/SPEC.md#numbers)).
-  - It says LexQ answers any key ending in `__delta` with `P-068`, though only a
-    top-level key in `facts` gets that answer
-    ([Returning a decision](spec/SPEC.md#returning-a-decision)).
 - **Tests** ([Tests](spec/SPEC.md#tests)): no test yet covers an attempt that times out
   while the body is arriving, sending a `Decimal` with an exponent, a group ID with a space,
   removing the spaces at either end of LexQ's `message`, or `null` in an enum field. No

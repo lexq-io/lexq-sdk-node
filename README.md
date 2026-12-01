@@ -6,16 +6,17 @@ The Node.js client for the [LexQ](https://lexq.io) execution API, published on n
 Your backend sends facts, such as an order's amount, and LexQ evaluates your rules and
 returns the decision. This package makes that call, with four safeguards:
 
-- Every call has a timeout that covers its retries.
+- Every call has a deadline that covers its retries.
 - An attempt that times out or hits a temporary error is sent again with the same
-  `Idempotency-Key`. If the first attempt succeeded, LexQ returns its result instead
-  of running the decision again. In an organization that uses
-  [Fail-open](https://docs.lexq.io/glossary#billing-and-infrastructure), LexQ keeps
+  `Idempotency-Key`. If LexQ has already finished an earlier attempt successfully, it
+  returns that result instead of running the decision again. In an organization that
+  uses [Fail-open](https://docs.lexq.io/glossary#billing-and-infrastructure), LexQ keeps
   running calls when an outage stops it from checking whether another request holds the
-  key. A retry that arrives then, while an earlier attempt is still running or after
-  that attempt failed, runs the decision again and is billed again.
+  key. A retry that arrives then, while an earlier attempt still holds the key, runs the
+  decision again and is billed as a new call.
 - A circuit breaker stops calling LexQ for a while when calls keep failing.
-- Every call requires a fallback: the decision your service uses when the call fails.
+- Every call requires a fallback, which returns the value your service uses when the call
+  fails.
 
 The LexQ SDK specification spells out each safeguard and how an SDK reads LexQ's
 responses. [spec/SPEC.md](spec/SPEC.md) is a copy of the version this package follows.
@@ -49,6 +50,7 @@ const lexq = new LexqClient({ apiKey: process.env.LEXQ_API_KEY! });
 const result = await lexq.execute(groupId, {
   facts: { paymentAmount: 150000, customerTier: "VIP" },
   // A/B routing reads trafficKey from contexts. In facts it is ignored.
+  // Make it a surrogate key or a keyed hash, never an email address or a phone number.
   contexts: { trafficKey: customerId },
   idempotencyKey: `checkout-${orderId}`,
   // What your service does when the call fails: here, no discount.
@@ -63,22 +65,24 @@ if (result.source === "lexq") {
   const blocked = [result.generatedVariables, result.mutatedFacts, result.inputFacts].some(
     (layer) => layer.isBlocked === true,
   );
-  // result.decisionTraces says why each rule fired or did not.
+  // result.decisionTraces says why each rule LexQ evaluated fired or did not.
 } else {
   // result.value is what the fallback returned, and result.error says why.
 }
 ```
 
-A decision is LexQ's `data` as it came back, with `source` added. A layer or a trace list
-that LexQ leaves out is empty, so you can read it without a check. The facts come in three
+A decision is LexQ's `data` as it came back, with `source` added. The facts come in three
 layers: `inputFacts` as LexQ received them, `mutatedFacts` with the new value of each fact
 the request sent that a rule changed, and `generatedVariables` with the keys the request
 did not send, such as a `SET_FACT` target. A `MUTATE_FACT` that changes `paymentAmount`
 also adds `paymentAmount__delta` to `generatedVariables`: how much it changed, not the new
-value. To send a decision's facts to another call, take each value from `mutatedFacts` or
+value. A layer, the contexts, or a trace list that LexQ leaves out or sends as `null` is
+empty, so you can read it without a check.
+
+To send a decision's facts in a later call, take each value from `mutatedFacts` or
 `generatedVariables` when it is there and from `inputFacts` otherwise, and leave out the
-`__delta` keys and `isBlocked`. LexQ answers a request whose `facts` holds a key that ends
-in `__delta` with `400` (`P-068`), and the fallback runs. Send an earlier block under
+`__delta` keys and `isBlocked`. LexQ answers `400` (`P-068`) when a key that ends in
+`__delta` is directly under `facts`, and the fallback runs. Send an earlier block under
 another key, such as `previouslyBlocked`: a request that sends `isBlocked: true` looks
 blocked whether or not a rule blocked it.
 
@@ -87,12 +91,12 @@ calculates in decimal and an amount can have more digits than a JavaScript numbe
 holds. Read it with `toString()`, for example to pass it to a decimal library, or with
 `toNumber()` when the nearest JavaScript number is enough. Arithmetic on a `Decimal`
 throws instead of rounding. To send an exact amount, pass `new Decimal("150000.50")` or
-a bigint. A string such as `"150000"` stays a string, and a fact whose type is NUMBER
-rejects it with `P-060`.
+a bigint. A string such as `"150000"` stays a string, and when an enabled rule reads a
+fact registered as NUMBER, LexQ can answer it with `400` (`P-060`).
 
 To send a fact you have no value for, set it to `null`. LexQ keeps the key, but a
-condition on a `null` value does not match, even in a rule that blocks. Make sure the
-group still decides such a request, as
+condition on a `null` value does not match, even in a rule that blocks. Make sure such a
+request still gets a decision, as
 [When an input is null](https://docs.lexq.io/guides/policy-rules#when-an-input-is-null)
 shows. A fact whose value is `undefined` is left out of the request. If an enabled rule
 reads it, LexQ answers `P-015` and the call uses the fallback.
@@ -108,9 +112,12 @@ instead of running it again.
 [Retrying a Failed Call](https://docs.lexq.io/api/execution#retrying-a-failed-call) says
 what a repeat gets otherwise.
 
-The circuit breaker opens for 10 seconds after 5 calls in a row end with a timeout, a
-failed connection, or a 5xx that does not carry `P-003`. `P-003` means an action of one of
-your rules failed, not that LexQ is down.
+A call that makes an attempt counts toward the circuit breaker when its deadline runs out,
+or its last attempt times out, cannot connect, loses its connection, gets a reply that is
+not valid HTTP, or gets a 5xx that does not carry `P-003`. `P-003` means an action of one
+of your rules failed, not that LexQ is down. By default, after 5 counted calls in a row,
+calls go straight to the fallback for 10 seconds, and then one trial call goes through
+while the others still get the fallback.
 
 The options are documented on `ClientOptions` and `ExecuteOptions` in the type
 definitions.
