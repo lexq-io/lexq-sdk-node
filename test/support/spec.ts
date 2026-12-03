@@ -22,9 +22,12 @@ export interface SpecValues {
     readonly breakerThreshold: number;
     readonly breakerCooldownMs: number;
     readonly maxResponseBytes: number;
+    readonly maxResponseNestingDepth: number;
+    readonly maxResponseNumberLength: number;
     readonly maxMessageLength: number;
     readonly maxKeyPathLength: number;
     readonly maxErrorCodeLength: number;
+    readonly maxTraceIdLength: number;
   };
 }
 

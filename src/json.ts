@@ -1,6 +1,21 @@
-import { MAX_KEY_PATH_LENGTH, MAX_REQUEST_NESTING_DEPTH } from "./contract.ts";
+import { MAX_KEY_PATH_LENGTH, MAX_REQUEST_NESTING_DEPTH, MAX_RESPONSE_NESTING_DEPTH, MAX_RESPONSE_NUMBER_LENGTH } from "./contract.ts";
 import { Decimal } from "./decimal.ts";
 import { cut, escaped } from "./text.ts";
+
+// The characters responseLimitProblem looks for, as UTF-16 code units.
+const QUOTE = 0x22;
+const BACKSLASH = 0x5c;
+const OPEN_BRACE = 0x7b;
+const CLOSE_BRACE = 0x7d;
+const OPEN_BRACKET = 0x5b;
+const CLOSE_BRACKET = 0x5d;
+const MINUS = 0x2d;
+const PLUS = 0x2b;
+const PERIOD = 0x2e;
+const DIGIT_0 = 0x30;
+const DIGIT_9 = 0x39;
+const LOWER_E = 0x65;
+const UPPER_E = 0x45;
 
 // JSON.isRawJSON and the source text JSON.parse passes to a reviver are in Node.js 21
 // and later, but not yet in TypeScript's lib.
@@ -40,7 +55,75 @@ export function encodeBody(facts: object, contexts: object | undefined): string 
   return `{${fields.join(",")}}`;
 }
 
-/** Parses a response body, turning every number into a Decimal that keeps the digits as written. */
+/**
+ * What puts a response body past the client's limits, as the words that follow "LexQ answered"
+ * and the status, or undefined when the body is within them. The limits are nesting deeper than
+ * MAX_RESPONSE_NESTING_DEPTH, with the outermost braces as the first level, and a number longer
+ * than MAX_RESPONSE_NUMBER_LENGTH characters, its sign, decimal point, and exponent included.
+ * Brackets and digits inside a string do not count. The check reads the text before
+ * decodeBody does, so no value is built from a body past either limit: JSON.parse builds an
+ * object for every level, and with a reviver, deep enough nesting overflows the stack (2,300
+ * levels did in a call through version 0.2.1 of this package, on Node.js 24.22.1 on macOS).
+ * Whether the text is JSON at all is left to decodeBody.
+ */
+export function responseLimitProblem(text: string): string | undefined {
+  let depth = 0;
+  let numberLength = 0;
+  let inString = false;
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (inString) {
+      if (code === BACKSLASH) {
+        // The escaped character, which may be a quote, does not end the string.
+        index += 1;
+      } else if (code === QUOTE) {
+        inString = false;
+      }
+      continue;
+    }
+    if (numberLength > 0 ? isNumberPart(code) : isNumberStart(code)) {
+      numberLength += 1;
+      if (numberLength > MAX_RESPONSE_NUMBER_LENGTH) {
+        return `with a number longer than ${MAX_RESPONSE_NUMBER_LENGTH} characters`;
+      }
+      continue;
+    }
+    numberLength = 0;
+    if (code === QUOTE) {
+      inString = true;
+    } else if (code === OPEN_BRACE || code === OPEN_BRACKET) {
+      depth += 1;
+      if (depth > MAX_RESPONSE_NESTING_DEPTH) {
+        return `with a body nested deeper than ${MAX_RESPONSE_NESTING_DEPTH} levels`;
+      }
+    } else if (code === CLOSE_BRACE || code === CLOSE_BRACKET) {
+      depth -= 1;
+    }
+  }
+  return undefined;
+}
+
+/** A minus sign or a digit, the characters a JSON number starts with. */
+function isNumberStart(code: number): boolean {
+  return code === MINUS || (code >= DIGIT_0 && code <= DIGIT_9);
+}
+
+/** A digit, a sign, a decimal point, or an exponent mark: what a JSON number holds after its first character. */
+function isNumberPart(code: number): boolean {
+  return (
+    (code >= DIGIT_0 && code <= DIGIT_9) ||
+    code === MINUS ||
+    code === PLUS ||
+    code === PERIOD ||
+    code === LOWER_E ||
+    code === UPPER_E
+  );
+}
+
+/**
+ * Parses a response body, turning every number into a Decimal that keeps the digits as written.
+ * Call it only on a body that responseLimitProblem passed.
+ */
 export function decodeBody(text: string): unknown {
   return JSON.parse(text, reviveNumber as Reviver);
 }

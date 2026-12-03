@@ -1,13 +1,25 @@
 // spec/SPEC.md, Wire: reading a response.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { CALL_FIELDS, clientFor, fallbackValue, lexqErrorOf, reply, startFakeLexq, type Responder } from "../support/fake-lexq.ts";
+import {
+  CALL_FIELDS,
+  clientFor,
+  decisionOf,
+  fallbackValue,
+  lexqErrorOf,
+  reply,
+  startFakeLexq,
+  type Responder,
+} from "../support/fake-lexq.ts";
 import { spec } from "../support/spec.ts";
 
 const {
   maxErrorCodeLength: MAX_ERROR_CODE_LENGTH,
   maxMessageLength: MAX_MESSAGE_LENGTH,
   maxResponseBytes: MAX_RESPONSE_BYTES,
+  maxResponseNestingDepth: MAX_NESTING_DEPTH,
+  maxResponseNumberLength: MAX_NUMBER_LENGTH,
+  maxTraceIdLength: MAX_TRACE_ID_LENGTH,
 } = spec.defaults;
 
 async function failureFrom(responder: Responder) {
@@ -32,9 +44,49 @@ for (const status of [301, 302, 307, 308]) {
     const { error, received } = await failureFrom(reply.text(status, "", { location: "/api/v1/execution/groups/elsewhere" }));
     assert.equal(error.reason, "response");
     assert.equal(error.status, status);
+    assert.equal(error.message, `LexQ answered ${status}, a redirect, which the client does not follow`);
     assert.equal(received.length, 1);
   });
 }
+
+test("a redirect whose body is LexQ's error keeps its errorCode, its message, and its trace ID", async () => {
+  const { error } = await failureFrom(
+    reply.json(302, '{"result":"ERROR","errorCode":"C-999","message":"Moved","data":{"traceId":"trace-9"}}', { location: "/elsewhere" }),
+  );
+  assert.equal(error.status, 302);
+  assert.equal(error.errorCode, "C-999");
+  assert.equal(error.traceId, "trace-9");
+  assert.equal(error.message, "LexQ answered 302 C-999, a redirect, which the client does not follow: Moved");
+});
+
+const interim: [string, string[]][] = [
+  ["a 102", ["HTTP/1.1 102 Processing\r\n\r\n"]],
+  ["a 103", ["HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n"]],
+  ["a 199", ["HTTP/1.1 199 Interim\r\n\r\n"]],
+  ["a 102 and a 103", ["HTTP/1.1 102 Processing\r\n\r\n", "HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n"]],
+];
+
+for (const [responses, heads] of interim) {
+  test(`the decision is read after ${responses} before the final response`, async (t) => {
+    const lexq = await startFakeLexq(reply.interim(heads, reply.decision()));
+    t.after(() => lexq.close());
+    const decision = decisionOf(await clientFor(lexq, { retry: false }).execute("group-1", { facts: {}, fallback: fallbackValue }));
+    assert.equal(decision.traceId, "trace-1");
+  });
+}
+
+// A 101 switches protocols, which only a client that asked to switch can handle.
+test("a 101 the client did not ask for is a connection failure", async () => {
+  const switching = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: example\r\n\r\n";
+  const { error } = await failureFrom(reply.interim([switching], reply.decision()));
+  assert.equal(error.reason, "connection");
+});
+
+// CONTRACT.md lists this under "Not followed yet": the specification says to skip a 100 too.
+test("a 100 the client did not ask for is a connection failure", async () => {
+  const { error } = await failureFrom(reply.interim(["HTTP/1.1 100 Continue\r\n\r\n"], reply.decision()));
+  assert.equal(error.reason, "connection");
+});
 
 test("a body that is not JSON is a failure that keeps its status", async () => {
   const { error } = await failureFrom(reply.text(502, "<html><body>502 Bad Gateway</body></html>"));
@@ -58,9 +110,33 @@ test("an errorCode that is not a short token is not kept", async () => {
   for (const code of ["P-015\nINFO", "x".repeat(MAX_ERROR_CODE_LENGTH + 1), ""]) {
     const { error } = await failureFrom(reply.json(400, JSON.stringify({ result: "ERROR", errorCode: code, message: "m" })));
     assert.equal(error.errorCode, undefined, JSON.stringify(code));
-    assert.equal(error.message, "LexQ answered 400");
+    assert.equal(error.message, "LexQ answered 400: m");
   }
 });
+
+// "LexQ answered" and the status, then any errorCode, what is wrong, and any message LexQ sent.
+const messages: [string, Responder, string, string | undefined][] = [
+  ["a 2xx without result SUCCESS", reply.json(200, '{"result":"ERROR","errorCode":"C-001","message":"m"}'), "LexQ answered 200 C-001 without result SUCCESS: m", "C-001"],
+  ["result SUCCESS on a 400", reply.json(400, '{"result":"SUCCESS","errorCode":"C-001","message":"m","data":{}}'), "LexQ answered 400 C-001 with result SUCCESS, which only a 2xx status can carry: m", "C-001"],
+  ["result SUCCESS without data", reply.json(200, '{"result":"SUCCESS","errorCode":"C-001","message":"m"}'), "LexQ answered 200 C-001 with result SUCCESS but no data: m", "C-001"],
+  ["a decision without a traceId", reply.json(200, `{"result":"SUCCESS","errorCode":"C-001","message":"m","data":{${CALL_FIELDS}}}`), "LexQ answered 200 C-001 with result SUCCESS but a decision without a traceId: m", "C-001"],
+  ["an error without an errorCode", reply.json(500, '{"result":"ERROR","message":"m"}'), "LexQ answered 500: m", undefined],
+  ["an error with an errorCode of the wrong form", reply.json(500, '{"result":"ERROR","errorCode":"C 001","message":"m"}'), "LexQ answered 500: m", undefined],
+  ["a redirect without an errorCode", reply.json(302, '{"result":"ERROR","message":"m"}'), "LexQ answered 302, a redirect, which the client does not follow: m", undefined],
+  ["a 2xx without a result", reply.json(200, '{"errorCode":"C-001","message":"m"}'), "LexQ answered 200 C-001 without result SUCCESS: m", "C-001"],
+  ["a 400 without a result", reply.json(400, '{"errorCode":"C-001","message":"m"}'), "LexQ answered 400 C-001: m", "C-001"],
+  ["a message of spaces only", reply.json(400, '{"result":"ERROR","errorCode":"C-001","message":"  "}'), "LexQ answered 400 C-001", "C-001"],
+  ["a message that is not a string", reply.json(400, '{"result":"ERROR","errorCode":"C-001","message":5}'), "LexQ answered 400 C-001", "C-001"],
+];
+
+for (const [answer, responder, message, errorCode] of messages) {
+  test(`the error for ${answer} says what LexQ answered`, async () => {
+    const { error } = await failureFrom(responder);
+    assert.equal(error.reason, "response");
+    assert.equal(error.message, message);
+    assert.equal(error.errorCode, errorCode);
+  });
+}
 
 test("the code is read from errorCode, not code", async () => {
   const { error } = await failureFrom(reply.json(404, '{"result":"ERROR","code":"P-001","message":"Policy group not found."}'));
@@ -68,24 +144,133 @@ test("the code is read from errorCode, not code", async () => {
   assert.equal(error.errorCode, undefined);
 });
 
-// Each one keeps the status it came with, and the errorCode when it carried one.
-const defects: [string, Responder, number, string | undefined][] = [
-  ["a 2xx with result ERROR", reply.json(200, '{"result":"ERROR","errorCode":"P-001","message":"x","data":{"traceId":"t"}}'), 200, "P-001"],
-  ["a 2xx without a result", reply.json(200, '{"errorCode":"P-001","data":{"traceId":"t","inputFacts":{}}}'), 200, "P-001"],
-  ["a 4xx with result SUCCESS", reply.json(400, '{"result":"SUCCESS","data":{"traceId":"t","inputFacts":{}}}'), 400, undefined],
-  ["a 5xx with result SUCCESS", reply.json(500, '{"result":"SUCCESS","data":{"traceId":"t","inputFacts":{}}}'), 500, undefined],
-  ["result SUCCESS without data", reply.json(200, '{"result":"SUCCESS"}'), 200, undefined],
-  ["JSON that is not an object", reply.json(200, '["SUCCESS"]'), 200, undefined],
+// Each one keeps the status it came with, the errorCode when it carried one, and the trace ID
+// only when it reports a failure with result ERROR.
+const defects: [string, Responder, number, string | undefined, string | undefined][] = [
+  ["a 2xx with result ERROR", reply.json(200, '{"result":"ERROR","errorCode":"P-001","message":"x","data":{"traceId":"t"}}'), 200, "P-001", "t"],
+  ["a 2xx without a result", reply.json(200, '{"errorCode":"P-001","data":{"traceId":"t","inputFacts":{}}}'), 200, "P-001", undefined],
+  ["a 4xx with result SUCCESS", reply.json(400, '{"result":"SUCCESS","data":{"traceId":"t","inputFacts":{}}}'), 400, undefined, undefined],
+  ["a 5xx with result SUCCESS", reply.json(500, '{"result":"SUCCESS","data":{"traceId":"t","inputFacts":{}}}'), 500, undefined, undefined],
+  ["result SUCCESS without data", reply.json(200, '{"result":"SUCCESS"}'), 200, undefined, undefined],
+  ["JSON that is not an object", reply.json(200, '["SUCCESS"]'), 200, undefined, undefined],
 ];
 
-for (const [defect, responder, status, errorCode] of defects) {
+for (const [defect, responder, status, errorCode, traceId] of defects) {
   test(`${defect} is a failure, even when it carries data`, async () => {
     const { error } = await failureFrom(responder);
     assert.equal(error.reason, "response");
     assert.equal(error.status, status);
     assert.equal(error.errorCode, errorCode);
+    assert.equal(error.traceId, traceId);
   });
 }
+
+test("a failure LexQ recorded carries its trace ID into the error", async () => {
+  const traceId = "00000000-0000-4000-8000-000000000001";
+  const { error } = await failureFrom(reply.json(400, JSON.stringify({ result: "ERROR", errorCode: "P-015", message: "m", data: { traceId } })));
+  assert.equal(error.errorCode, "P-015");
+  assert.equal(error.traceId, traceId);
+});
+
+test("a trace ID is kept up to its limit, and not when it is longer or not a short token", async () => {
+  const longest = "t".repeat(MAX_TRACE_ID_LENGTH);
+  const cases: [unknown, string | undefined][] = [
+    [longest, longest],
+    [`${longest}t`, undefined],
+    ["t\nt", undefined],
+    ["a b", undefined],
+    ["", undefined],
+    [42, undefined],
+  ];
+  for (const [traceId, kept] of cases) {
+    const { error } = await failureFrom(reply.json(400, JSON.stringify({ result: "ERROR", errorCode: "P-015", message: "m", data: { traceId } })));
+    assert.equal(error.traceId, kept, JSON.stringify(traceId));
+  }
+});
+
+test("only the answer that ends the call gives the error its trace ID", async (t) => {
+  // A 503 is retried, so the second answer ends each call.
+  const retried = reply.json(503, '{"result":"ERROR","errorCode":"C-999","message":"m","data":{"traceId":"first"}}');
+  const lexq = await startFakeLexq(retried, reply.error(400, "P-015"), retried, reply.json(400, '{"result":"ERROR","errorCode":"P-015","message":"m","data":{"traceId":"second"}}'));
+  t.after(() => lexq.close());
+  const client = clientFor(lexq, { breaker: false });
+  const withoutOne = lexqErrorOf(await client.execute("group-1", { facts: {}, timeoutMs: 2000, fallback: fallbackValue }));
+  const withOne = lexqErrorOf(await client.execute("group-1", { facts: {}, timeoutMs: 2000, fallback: fallbackValue }));
+  assert.equal(lexq.received.length, 4);
+  assert.equal(withoutOne.traceId, undefined);
+  assert.equal(withOne.traceId, "second");
+});
+
+/** A decision whose inputFacts holds `value` under the key x, three levels into the body. */
+function decisionWith(value: string): Responder {
+  return reply.decision(`{"traceId":"trace-1",${CALL_FIELDS},"inputFacts":{"x":${value}}}`);
+}
+
+/** Lists nested `levels` deep. */
+function nested(levels: number): string {
+  return "[".repeat(levels) + "]".repeat(levels);
+}
+
+test("a body nested as deep as the limit is a decision", async (t) => {
+  const lexq = await startFakeLexq(decisionWith(nested(MAX_NESTING_DEPTH - 3)));
+  t.after(() => lexq.close());
+  decisionOf(await clientFor(lexq, { retry: false }).execute("group-1", { facts: {}, fallback: fallbackValue }));
+});
+
+test("a body nested one level deeper than the limit is a failure that keeps its status", async () => {
+  const { error } = await failureFrom(decisionWith(nested(MAX_NESTING_DEPTH - 2)));
+  assert.equal(error.reason, "response");
+  assert.equal(error.status, 200);
+  assert.equal(error.errorCode, undefined);
+  assert.equal(error.message, `LexQ answered 200 with a body nested deeper than ${MAX_NESTING_DEPTH} levels`);
+});
+
+test("a body that runs the thread out of stack is a failure that says so", async (t) => {
+  // A stand-in JSON.parse throws what a small stack makes it throw, whenever a reviver is passed.
+  const parse = JSON.parse;
+  t.mock.method(JSON, "parse", (...args: Parameters<typeof JSON.parse>): unknown => {
+    if (args[1] !== undefined) {
+      throw new RangeError("Maximum call stack size exceeded");
+    }
+    return parse(...args);
+  });
+  const { error } = await failureFrom(reply.decision());
+  assert.equal(error.reason, "response");
+  assert.equal(error.status, 200);
+  assert.equal(error.errorCode, undefined);
+  assert.equal(error.message, "LexQ answered 200 with a body that nests deeper than JSON.parse can read in this thread");
+});
+
+test("a number as long as the limit is a decision, with every character it had", async (t) => {
+  // The sign, the decimal point, and the exponent count toward the length.
+  const number = `-1.${"0".repeat(MAX_NUMBER_LENGTH - 6)}E+5`;
+  const lexq = await startFakeLexq(decisionWith(number));
+  t.after(() => lexq.close());
+  const decision = decisionOf(await clientFor(lexq, { retry: false }).execute("group-1", { facts: {}, fallback: fallbackValue }));
+  assert.equal(String(decision.inputFacts.x), number);
+});
+
+test("a number one character longer than the limit is a failure that keeps its status", async () => {
+  const { error } = await failureFrom(decisionWith(`-1.${"0".repeat(MAX_NUMBER_LENGTH - 5)}E+5`));
+  assert.equal(error.reason, "response");
+  assert.equal(error.status, 200);
+  assert.equal(error.errorCode, undefined);
+  assert.equal(error.message, `LexQ answered 200 with a number longer than ${MAX_NUMBER_LENGTH} characters`);
+});
+
+test("brackets, digits, and escaped quotes inside a string count toward neither limit", async (t) => {
+  const text = `"[\\"${"[".repeat(MAX_NESTING_DEPTH)}\\\\${"9".repeat(MAX_NUMBER_LENGTH + 1)}"`;
+  const lexq = await startFakeLexq(decisionWith(text));
+  t.after(() => lexq.close());
+  const decision = decisionOf(await clientFor(lexq, { retry: false }).execute("group-1", { facts: {}, fallback: fallbackValue }));
+  assert.equal(decision.inputFacts.x, JSON.parse(text));
+});
+
+test("a redirect past a limit keeps the redirect's message", async () => {
+  const { error } = await failureFrom(reply.json(302, nested(MAX_NESTING_DEPTH + 1)));
+  assert.equal(error.status, 302);
+  assert.equal(error.message, "LexQ answered 302, a redirect, which the client does not follow");
+});
 
 const brokenDecisions: [string, string, string][] = [
   ["a decision without a traceId", `{${CALL_FIELDS},"inputFacts":{}}`, "without a traceId"],

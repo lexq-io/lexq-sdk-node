@@ -2,8 +2,10 @@
 // bytes, for the outcomes in the retry table of spec/SPEC.md and no others.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Decimal } from "../../src/index.ts";
+import { Decimal, LexqClient } from "../../src/index.ts";
 import {
+  TEST_API_KEY,
+  closedPort,
   clientFor,
   decisionOf,
   fallbackValue,
@@ -94,6 +96,68 @@ for (const [outcome, first] of retried) {
     assert.equal(lexq.received.length, 2);
   });
 }
+
+const mayHaveRun: [string, Responder][] = [
+  ["a timeout", reply.hang()],
+  ["a failed connection", reply.drop()],
+  ["502", reply.text(502, "<html>Bad Gateway</html>")],
+  ["504", reply.text(504, "<html>Gateway Timeout</html>")],
+];
+
+for (const [first, firstReply] of mayHaveRun) {
+  for (const [second, secondReply] of mayHaveRun) {
+    test(`${first} and then ${second} share one retry, so the second ends the call`, async (t) => {
+      const lexq = await startFakeLexq(firstReply, secondReply, reply.decision());
+      t.after(() => lexq.close());
+      const client = clientFor(lexq, { attemptTimeoutMs: 150, breaker: false });
+      const error = lexqErrorOf(await client.execute("group-1", { facts: {}, timeoutMs: 3000, fallback: fallbackValue }));
+      assert.equal(lexq.received.length, 2);
+      assert.equal(error.attempts.length, 2);
+    });
+  }
+}
+
+test("a connection that fails before the request goes out uses the one retry too", async () => {
+  const port = await closedPort();
+  const client = new LexqClient({ apiKey: TEST_API_KEY, baseUrl: `http://127.0.0.1:${port}`, breaker: false });
+  const error = lexqErrorOf(await client.execute("group-1", { facts: {}, timeoutMs: 3000, fallback: fallbackValue }));
+  assert.equal(error.reason, "connection");
+  assert.equal(error.attempts.length, 2);
+});
+
+test("retries after 503 and 429 do not use the one retry", async (t) => {
+  const lexq = await startFakeLexq(
+    reply.unavailable(),
+    reply.text(502, "<html>Bad Gateway</html>"),
+    reply.error(429, "C-007", "Too many requests", { "retry-after": "0" }),
+    reply.decision(),
+  );
+  t.after(() => lexq.close());
+  decisionOf(await clientFor(lexq, { breaker: false }).execute("group-1", { facts: {}, timeoutMs: 3000, fallback: fallbackValue }));
+  assert.equal(lexq.received.length, 4);
+});
+
+test("a retry after I-002 does not use the one retry", async (t) => {
+  const lexq = await startFakeLexq(reply.text(504, "<html>Gateway Timeout</html>"), reply.error(409, "I-002"), reply.decision());
+  t.after(() => lexq.close());
+  decisionOf(await clientFor(lexq, { breaker: false }).execute("group-1", { facts: {}, timeoutMs: 3000, fallback: fallbackValue }));
+  assert.equal(lexq.received.length, 3);
+});
+
+test("once the one retry is used, a 503 is still retried, and the next 502 or 504 ends the call", async (t) => {
+  const lexq = await startFakeLexq(
+    reply.text(502, "<html>Bad Gateway</html>"),
+    reply.unavailable(),
+    reply.text(504, "<html>Gateway Timeout</html>"),
+    reply.decision(),
+  );
+  t.after(() => lexq.close());
+  const error = lexqErrorOf(
+    await clientFor(lexq, { breaker: false }).execute("group-1", { facts: {}, timeoutMs: 3000, fallback: fallbackValue }),
+  );
+  assert.equal(lexq.received.length, 3);
+  assert.equal(error.status, 504);
+});
 
 test("409 with I-002 is retried after a longer wait than a backoff", async (t) => {
   const lexq = await startFakeLexq(reply.error(409, "I-002"), reply.decision());
@@ -186,7 +250,7 @@ for (const status of [500, 503]) {
   });
 }
 
-test("retries stop after the attempt limit even when the deadline has time left", async (t) => {
+test("503 is retried until the attempt limit, which stops retries even when the deadline has time left", async (t) => {
   const lexq = await startFakeLexq(reply.unavailable());
   t.after(() => lexq.close());
   const error = lexqErrorOf(

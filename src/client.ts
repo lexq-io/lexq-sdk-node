@@ -1,8 +1,16 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
-import { isRecord, sendAttempt, type AttemptOutcome, type PreparedRequest } from "./attempt.ts";
+import { answered, isRecord, sendAttempt, type AttemptOutcome, type PreparedRequest } from "./attempt.ts";
 import { CircuitBreaker } from "./breaker.ts";
-import { ATTEMPT_TIMEOUT_MS, BASE_URL, BREAKER_COOLDOWN_MS, BREAKER_THRESHOLD, DEADLINE_MS, MAX_ATTEMPTS } from "./contract.ts";
+import {
+  ATTEMPT_TIMEOUT_MS,
+  BASE_URL,
+  BREAKER_COOLDOWN_MS,
+  BREAKER_THRESHOLD,
+  DEADLINE_MS,
+  MAX_ATTEMPTS,
+  USER_AGENT,
+} from "./contract.ts";
 import { Decimal } from "./decimal.ts";
 import { LexqError, type Attempt } from "./errors.ts";
 import { encodeBody } from "./json.ts";
@@ -174,12 +182,15 @@ export class LexqClient {
         accept: "application/json",
         "content-type": "application/json",
         "idempotency-key": idempotencyKey,
+        "user-agent": USER_AGENT,
         "x-api-key": this.#apiKey,
       },
       body,
     };
     const deadlineAt = performance.now() + timeoutMs;
     const attempts: Attempt[] = [];
+    // Whether the call has made its one retry after an attempt LexQ may have run.
+    let retriedOnce = false;
     for (;;) {
       const left = deadlineAt - performance.now();
       if (left <= 0) {
@@ -198,9 +209,10 @@ export class LexqClient {
         outcome = {
           kind: "response",
           status: outcome.status,
-          errorCode: undefined,
-          message: `LexQ answered ${outcome.status} with result SUCCESS but a decision ${decision}`,
+          errorCode: outcome.errorCode,
+          message: answered(outcome.status, outcome.errorCode, ` with result SUCCESS but a decision ${decision}`, outcome.said),
           retryAfter: null,
+          traceId: undefined,
         };
       }
       attempts.push({
@@ -212,22 +224,36 @@ export class LexqClient {
       if (outcome.kind === "timeout" && limit === left) {
         return deadline(timeoutMs, attempts, idempotencyKey);
       }
-      const wait = retry && attempts.length < MAX_ATTEMPTS ? waitBeforeRetry(outcome, attempts.length) : undefined;
-      if (wait === undefined || performance.now() + wait >= deadlineAt) {
+      const next = retry && attempts.length < MAX_ATTEMPTS ? nextRetry(outcome, attempts.length) : undefined;
+      if (next === undefined || (next.once && retriedOnce) || performance.now() + next.waitMs >= deadlineAt) {
         return failure(outcome, limit, attempts, idempotencyKey);
       }
-      await sleep(wait);
+      retriedOnce ||= next.once;
+      await sleep(next.waitMs);
     }
   }
 }
 
+/** How a failed attempt is sent again. */
+interface Retry {
+  /** How long to wait first, in milliseconds. */
+  readonly waitMs: number;
+  /**
+   * Whether LexQ may have run the decision: the attempt timed out, its connection failed, or
+   * it got a 502 or 504. A call sends such an attempt again only once, and after that retry,
+   * the next attempt that fails in one of those ways ends the call.
+   */
+  readonly once: boolean;
+}
+
 /**
- * How long to wait before the next attempt, or undefined when the outcome is not retried.
- * A code decides before the status does, because LexQ may move a code to another status.
+ * How the next attempt follows `outcome`, or undefined when the outcome is not retried. A code
+ * decides before the status does, because LexQ may move a code to another status.
  */
-function waitBeforeRetry(outcome: AttemptOutcome, failedAttempts: number): number | undefined {
+function nextRetry(outcome: AttemptOutcome, failedAttempts: number): Retry | undefined {
   if (outcome.kind === "timeout" || outcome.kind === "connection") {
-    return backoff(failedAttempts);
+    // A connection that failed before the request went out counts the same.
+    return { waitMs: backoff(failedAttempts), once: true };
   }
   if (outcome.kind !== "response") {
     return undefined;
@@ -237,7 +263,7 @@ function waitBeforeRetry(outcome: AttemptOutcome, failedAttempts: number): numbe
       // Another request with this key started less than a minute ago, and it is still running
       // or failed without freeing the key. Once a running request succeeds, a retry gets its
       // decision.
-      return keyInUseWait();
+      return { waitMs: keyInUseWait(), once: false };
     case "I-001":
       // LexQ holds a successful decision for this key, made for a different request.
     case "B-008":
@@ -248,12 +274,13 @@ function waitBeforeRetry(outcome: AttemptOutcome, failedAttempts: number): numbe
   }
   switch (outcome.status) {
     case 502:
-    case 503:
     case 504:
-      return backoff(failedAttempts);
+      return { waitMs: backoff(failedAttempts), once: true };
+    case 503:
+      return { waitMs: backoff(failedAttempts), once: false };
     case 429:
       // A request rejected with 429 did not use its key.
-      return rateLimitWait(outcome.retryAfter, Date.now());
+      return { waitMs: rateLimitWait(outcome.retryAfter, Date.now()), once: false };
     default:
       return undefined;
   }
@@ -313,6 +340,7 @@ function failure(
         reason: "response",
         status: outcome.status,
         errorCode: outcome.errorCode,
+        traceId: outcome.traceId,
         attempts,
         idempotencyKey,
       });
