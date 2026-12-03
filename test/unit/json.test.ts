@@ -1,10 +1,33 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Decimal } from "../../src/index.ts";
-import { decodeBody, encodeBody } from "../../src/json.ts";
+import { decodeBody, encodeBody, responseLimitProblem } from "../../src/json.ts";
 import { constant, spec } from "../support/spec.ts";
 
 const MAX_DEPTH = constant("MAX_REQUEST_NESTING_DEPTH");
+const { maxResponseNestingDepth: MAX_RESPONSE_DEPTH, maxResponseNumberLength: MAX_NUMBER_LENGTH } = spec.defaults;
+
+test("a response body at each limit passes, and one past either limit fails", () => {
+  const deepest = "[".repeat(MAX_RESPONSE_DEPTH) + "]".repeat(MAX_RESPONSE_DEPTH);
+  assert.equal(responseLimitProblem(deepest), undefined);
+  assert.equal(responseLimitProblem(`{"a":${deepest}}`), `with a body nested deeper than ${MAX_RESPONSE_DEPTH} levels`);
+  // Objects count as levels, empty ones too.
+  assert.equal(responseLimitProblem('{"a":'.repeat(MAX_RESPONSE_DEPTH) + "{}" + "}".repeat(MAX_RESPONSE_DEPTH)), `with a body nested deeper than ${MAX_RESPONSE_DEPTH} levels`);
+  const longest = `-1.5e+${"1".repeat(MAX_NUMBER_LENGTH - 6)}`;
+  assert.equal(responseLimitProblem(`[${longest},1]`), undefined);
+  assert.equal(responseLimitProblem(`[${longest}1]`), `with a number longer than ${MAX_NUMBER_LENGTH} characters`);
+});
+
+test("the limits count nothing inside a string, and a string that ends in an escaped backslash still ends there", () => {
+  const inside = `"\\"${"[".repeat(MAX_RESPONSE_DEPTH + 1)}${"9".repeat(MAX_NUMBER_LENGTH + 1)}"`;
+  assert.equal(responseLimitProblem(`{${inside}:${inside}}`), undefined);
+  // The string holds one backslash and then ends, so the brackets after it count.
+  assert.equal(responseLimitProblem(`["\\\\",${"[".repeat(MAX_RESPONSE_DEPTH)}`), `with a body nested deeper than ${MAX_RESPONSE_DEPTH} levels`);
+});
+
+test("letters in true, false, and null are not counted as a number", () => {
+  assert.equal(responseLimitProblem(`[${"true,false,null,".repeat(MAX_NUMBER_LENGTH)}1]`), undefined);
+});
 
 test("strings and keys are escaped the way JSON.stringify escapes them", () => {
   // A line separator, an emoji, and a lone surrogate, which JSON.stringify writes as \ud800.

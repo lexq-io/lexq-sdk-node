@@ -25,15 +25,17 @@ in the LexQ SDK specification, copied in [spec/SPEC.md](spec/SPEC.md), and
   `v1.2.3` counts as a version, even one meant as a tag of this package.
 - `spec/values.json` holds the values the specification sets: LexQ's enums and
   constants, the error codes the specification names, and the defaults.
-  `scripts/gen-contract.mjs` writes `src/contract.ts` from it, and the tests take their
-  expected values from it. `npm test` also fails when `src/contract.ts` was changed by
-  hand, or when the documentation gives a default, a LexQ constant, or an error status
-  that differs from `spec/values.json`.
+  `scripts/gen-contract.mjs` writes `src/contract.ts` from it and from the version in
+  `package.json`, which the `User-Agent` carries, and the tests take their expected values
+  from the same two files. `npm test` also fails when `src/contract.ts` differs from what
+  the script writes, or when the documentation gives a default, a LexQ constant, or an
+  error status that differs from `spec/values.json`.
 - Add a runtime dependency only with a reason in the pull request. Every dependency
   ships into every customer's server.
 - Errors and logging follow [Errors](spec/SPEC.md#errors) in the specification.
 - Publish only from a tag. Raise `version` in `package.json` inside the pull request,
-  where a reviewer sees it beside the change that justifies it. After the merge, push
+  where a reviewer sees it beside the change that justifies it, and run
+  `node scripts/gen-contract.mjs` so the `User-Agent` carries it. After the merge, push
   the matching `v<version>` tag. CI stages that version on npm with provenance, and it
   goes public only when a maintainer approves it there with two-factor authentication.
   Never run `npm publish` by hand. `repository` in `package.json` names this

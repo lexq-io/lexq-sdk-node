@@ -11,9 +11,11 @@
  *   which ended before the call's deadline, and no retry followed.
  * - `connection`: the last attempt failed before LexQ's whole answer arrived, other than by
  *   running out of time or by getting a body larger than the client will read. For example,
- *   it could not connect, the connection broke, or what came back was not valid HTTP.
+ *   it could not connect, the connection broke, or what came back was not an HTTP response
+ *   the client can read, such as a `101` it did not ask for.
  * - `response`: an answer came back that is not a decision. `status` holds the HTTP
- *   status, and `errorCode` holds LexQ's code when the body carried one.
+ *   status, `errorCode` holds LexQ's code when the body carried one, and `traceId` holds the
+ *   trace ID of the failed execution when LexQ recorded one.
  */
 export type LexqErrorReason = "breaker_open" | "invalid_input" | "deadline" | "timeout" | "connection" | "response";
 
@@ -21,8 +23,8 @@ export type LexqErrorReason = "breaker_open" | "invalid_input" | "deadline" | "t
 export interface Attempt {
   /**
    * Whether the attempt ran out of time (`timeout`), got an answer that is not a decision or
-   * whose body is larger than the client will read (`response`), or failed in another way
-   * before the whole answer arrived (`connection`).
+   * whose body is past the client's limits on size, nesting, or number length (`response`),
+   * or failed in another way before the whole answer arrived (`connection`).
    */
   readonly outcome: "timeout" | "connection" | "response";
   /** The HTTP status, when an answer came back. */
@@ -39,7 +41,8 @@ export interface Attempt {
  * It never carries the API key, a value from the facts or contexts, or a raw response
  * body. Keep `idempotencyKey` to repeat the call: if LexQ finished the decision and it
  * succeeded, a repeat with that key within 24 hours returns it instead of running it
- * again. What a repeat gets otherwise: https://docs.lexq.io/api/execution#retrying-a-failed-call
+ * again, unless a fault on LexQ's side keeps LexQ from finding it. What a repeat gets
+ * otherwise: https://docs.lexq.io/api/execution#retrying-a-failed-call
  */
 export class LexqError extends Error {
   override readonly name = "LexqError";
@@ -48,6 +51,13 @@ export class LexqError extends Error {
   readonly status: number | undefined;
   /** LexQ's `errorCode`, for example `P-015` or `I-001`, when the answer carried one. Branch on this, not on the message. */
   readonly errorCode: string | undefined;
+  /**
+   * The trace ID LexQ gave the failed execution, when the answer that ended the call reports
+   * one LexQ recorded in its execution history, such as a `P-015` for a missing fact. Store it
+   * as you would a decision's `traceId`. An ID that is not 1 to 64 ASCII letters, digits,
+   * hyphens, or underscores is not kept.
+   */
+  readonly traceId: string | undefined;
   /** Every attempt, in order. Empty when the call made no attempt. */
   readonly attempts: readonly Attempt[];
   /**
@@ -63,6 +73,7 @@ export class LexqError extends Error {
       readonly reason: LexqErrorReason;
       readonly status?: number | undefined;
       readonly errorCode?: string | undefined;
+      readonly traceId?: string | undefined;
       readonly attempts: readonly Attempt[];
       readonly idempotencyKey: string | undefined;
       readonly cause?: unknown;
@@ -72,6 +83,7 @@ export class LexqError extends Error {
     this.reason = fields.reason;
     this.status = fields.status;
     this.errorCode = fields.errorCode;
+    this.traceId = fields.traceId;
     this.attempts = Object.freeze([...fields.attempts]);
     this.idempotencyKey = fields.idempotencyKey;
   }

@@ -16,7 +16,7 @@ async function readProse(path: string): Promise<string> {
   return (await readFile(new URL(path, ROOT), "utf8")).replace(/\s+/g, " ").replace(/ \* /g, " ");
 }
 
-test("src/contract.ts is what scripts/gen-contract.mjs writes from spec/values.json", () => {
+test("src/contract.ts is what scripts/gen-contract.mjs writes from spec/values.json and package.json", () => {
   execFileSync(process.execPath, [fileURLToPath(new URL("scripts/gen-contract.mjs", ROOT)), "--check"], { stdio: "pipe" });
 });
 

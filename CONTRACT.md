@@ -1,6 +1,6 @@
 # Client contract
 
-`@lexq/sdk` follows v0.1.2 of the LexQ SDK specification. The specification's version
+`@lexq/sdk` follows v0.2.0 of the LexQ SDK specification. The specification's version
 numbers are separate from this package's. [spec/SPEC.md](spec/SPEC.md) is an unchanged copy
 of that version and says what the client must do when it calls LexQ. This file lists
 where the client does not yet do what that version says, and it maps the specification
@@ -25,12 +25,18 @@ Until an item is closed, the client does what the item says instead.
 - **`Retry-After`** ([Defaults](spec/SPEC.md#defaults)): the client reads a whole number of
   seconds and the IMF-fixdate form, such as `Tue, 10 Nov 2026 00:00:05 GMT`. The RFC 850
   and asctime forms count as no `Retry-After`.
+- **A `100` the client did not ask for**
+  ([Reading a response](spec/SPEC.md#reading-a-response)): it is not skipped. `fetch` in
+  Node.js ends the attempt with a socket error, so the attempt is a `connection` failure.
+  The client never sends `Expect: 100-continue`, the header that asks for a `100`.
+- **Deep responses** ([Reading a response](spec/SPEC.md#reading-a-response)): `JSON.parse`
+  uses stack space for each level of nesting when it calls the reviver that keeps numbers
+  exact, so a thread with a small stack cannot read a body nested close to the limit. On
+  Node.js 24.22.1 on macOS, a Worker started with `resourceLimits.stackSizeMb` set to 0.4
+  could not read a body nested 512 levels deep, and one started with 0.5 could. The default
+  `resourceLimits.stackSizeMb` is 4. Such an attempt fails as `response`, with a message
+  that says the body nests deeper than `JSON.parse` can read in this thread.
 - **Errors** ([Errors](spec/SPEC.md#errors)):
-  - The message leaves out LexQ's `message` when the answer carries no `errorCode` or one
-    of the wrong form, when a `2xx` does not carry `result: "SUCCESS"`, when an answer
-    with `result: "SUCCESS"` is not a decision, and when the answer is a redirect. The
-    error of a redirect, and of a `2xx` with `result: "SUCCESS"` whose `data` is an object
-    but not a decision, also leaves out any `errorCode` the body carries.
   - When a getter, a `toJSON` method, or a proxy in the facts or contexts throws a
     `TypeError`, its message becomes the error's message unchanged, not made one line or
     cut to length.

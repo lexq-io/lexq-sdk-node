@@ -1,15 +1,25 @@
-import { MAX_ERROR_CODE_LENGTH, MAX_MESSAGE_LENGTH, MAX_RESPONSE_BYTES } from "./contract.ts";
+import { MAX_ERROR_CODE_LENGTH, MAX_MESSAGE_LENGTH, MAX_RESPONSE_BYTES, MAX_TRACE_ID_LENGTH } from "./contract.ts";
 import { Decimal } from "./decimal.ts";
-import { decodeBody } from "./json.ts";
+import { decodeBody, responseLimitProblem } from "./json.ts";
 import { cut, spaced } from "./text.ts";
 
 // LexQ's codes look like P-015 or ACT-033. A value that is not a short token, such as
 // text with a line break, is not kept as a code.
 const ERROR_CODE = new RegExp(`^[A-Za-z0-9_-]{1,${MAX_ERROR_CODE_LENGTH}}$`);
 
+// LexQ's trace IDs are UUIDs. A value that is not a short token is not kept either.
+const TRACE_ID = new RegExp(`^[A-Za-z0-9_-]{1,${MAX_TRACE_ID_LENGTH}}$`);
+
 /** What one attempt came back with. */
 export type AttemptOutcome =
-  | { readonly kind: "decision"; readonly status: number; readonly data: Readonly<Record<string, unknown>> }
+  | {
+      readonly kind: "decision";
+      readonly status: number;
+      readonly data: Readonly<Record<string, unknown>>;
+      /** The answer's errorCode and message, for the error when `data` is not a decision. */
+      readonly errorCode: string | undefined;
+      readonly said: string;
+    }
   | { readonly kind: "timeout" }
   | { readonly kind: "connection"; readonly cause: unknown }
   | {
@@ -18,6 +28,8 @@ export type AttemptOutcome =
       readonly errorCode: string | undefined;
       readonly message: string;
       readonly retryAfter: string | null;
+      /** The trace ID of the failed execution the answer reports, when it carries one. */
+      readonly traceId: string | undefined;
     };
 
 export interface PreparedRequest {
@@ -61,8 +73,9 @@ export async function sendAttempt(request: PreparedRequest, timeoutMs: number): 
 
 /**
  * The body as text, or undefined when it is larger than MAX_RESPONSE_BYTES. A larger body
- * makes the attempt a failure that keeps its status, even when it carries a decision, so the
- * client never holds it all in memory.
+ * makes the attempt a failure that keeps its status, even when it carries a decision. The limit
+ * bounds what the client reads, not what the values take once built, so classify also checks
+ * the nesting and the length of each number before it parses the text.
  */
 async function readBody(response: Response): Promise<string | undefined> {
   if (Number(response.headers.get("content-length")) > MAX_RESPONSE_BYTES) {
@@ -91,48 +104,80 @@ async function readBody(response: Response): Promise<string | undefined> {
 }
 
 function classify(status: number, text: string | undefined, retryAfter: string | null): AttemptOutcome {
-  const failure = (errorCode: string | undefined, message: string): AttemptOutcome => ({
+  const failure = (errorCode: string | undefined, message: string, traceId?: string): AttemptOutcome => ({
     kind: "response",
     status,
     errorCode,
     message,
     retryAfter,
+    traceId,
   });
-  if (status >= 300 && status < 400) {
-    return failure(undefined, `LexQ answered ${status}, a redirect, which the client does not follow`);
-  }
+  // A redirect's message says that the client does not follow it, whatever its body holds.
+  const redirect = status >= 300 && status < 400;
+  /** A failure whose body gave nothing to keep. */
+  const unread = (problem: string): AttemptOutcome => failure(undefined, answered(status, undefined, redirect ? REDIRECT : ` ${problem}`, ""));
   if (text === undefined) {
-    return failure(undefined, `LexQ answered ${status} with a body larger than ${MAX_RESPONSE_BYTES} bytes`);
+    return unread(`with a body larger than ${MAX_RESPONSE_BYTES} bytes`);
+  }
+  const problem = responseLimitProblem(text);
+  if (problem !== undefined) {
+    return unread(problem);
   }
   let body: unknown;
   try {
     body = decodeBody(text);
-  } catch {
+  } catch (error) {
+    if (error instanceof RangeError) {
+      // JSON.parse uses stack space for each level when it calls a reviver, so a body within the
+      // limit can still exhaust a small stack, such as that of a Worker started with a small
+      // resourceLimits.stackSizeMb.
+      return unread("with a body that nests deeper than JSON.parse can read in this thread");
+    }
     // A load balancer's error page or a wrong host's 404 is HTML.
-    return failure(undefined, `LexQ answered ${status} with a body that is not JSON`);
+    return unread("with a body that is not JSON");
   }
   if (!isRecord(body)) {
-    return failure(undefined, `LexQ answered ${status} with JSON that is not an object`);
+    return unread("with JSON that is not an object");
   }
   const errorCode = typeof body.errorCode === "string" && ERROR_CODE.test(body.errorCode) ? body.errorCode : undefined;
+  // An answer that reports a failed execution LexQ recorded carries its trace ID in data.
+  const traceId = body.result === "ERROR" ? traceIdOf(body.data) : undefined;
+  // LexQ's own message, kept whatever the result and whether or not the answer has a code.
+  const said = typeof body.message === "string" ? clean(body.message) : "";
+  if (redirect) {
+    return failure(errorCode, answered(status, errorCode, REDIRECT, said), traceId);
+  }
   const succeeded = status >= 200 && status < 300;
   if (body.result === "SUCCESS") {
     if (!succeeded) {
-      return failure(errorCode, `LexQ answered ${status} with result SUCCESS, which only a 2xx status can carry`);
+      return failure(errorCode, answered(status, errorCode, " with result SUCCESS, which only a 2xx status can carry", said));
     }
     if (!isRecord(body.data)) {
-      return failure(errorCode, `LexQ answered ${status} with result SUCCESS but no data`);
+      return failure(errorCode, answered(status, errorCode, " with result SUCCESS but no data", said));
     }
-    return { kind: "decision", status, data: body.data };
+    return { kind: "decision", status, data: body.data, errorCode, said };
   }
-  if (succeeded) {
-    return failure(errorCode, `LexQ answered ${status} without result SUCCESS`);
+  return failure(errorCode, answered(status, errorCode, succeeded ? " without result SUCCESS" : "", said), traceId);
+}
+
+const REDIRECT = ", a redirect, which the client does not follow";
+
+/**
+ * An error message: "LexQ answered" and the status, then the errorCode, what is wrong, and LexQ's
+ * own message, each when there is one.
+ */
+export function answered(status: number, errorCode: string | undefined, problem: string, said: string): string {
+  const code = errorCode === undefined ? "" : ` ${errorCode}`;
+  return `LexQ answered ${status}${code}${problem}${said === "" ? "" : `: ${said}`}`;
+}
+
+/** `data.traceId` when it is a short token, or undefined. */
+function traceIdOf(data: unknown): string | undefined {
+  if (!isRecord(data)) {
+    return undefined;
   }
-  if (errorCode === undefined) {
-    return failure(undefined, `LexQ answered ${status}`);
-  }
-  const message = typeof body.message === "string" ? `: ${clean(body.message)}` : "";
-  return failure(errorCode, `LexQ answered ${status} ${errorCode}${message}`);
+  const { traceId } = data;
+  return typeof traceId === "string" && TRACE_ID.test(traceId) ? traceId : undefined;
 }
 
 function clean(message: string): string {

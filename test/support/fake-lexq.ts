@@ -122,6 +122,15 @@ export const reply = {
       setTimeout(() => responder(response, request), ms);
     };
   },
+  /** Writes each of `heads`, an interim (1xx) response as raw text, before `final` answers. */
+  interim(heads: readonly string[], final: Responder): Responder {
+    return (response, request) => {
+      for (const head of heads) {
+        response.socket?.write(head);
+      }
+      final(response, request);
+    };
+  },
 };
 
 /** A client pointed at the fake server, with any options a test sets. */

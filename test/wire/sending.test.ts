@@ -1,5 +1,6 @@
 // spec/SPEC.md, Wire: sending a request.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { createServer, type AddressInfo, type Socket } from "node:net";
 import { inspect } from "node:util";
 import { test } from "node:test";
@@ -43,6 +44,14 @@ test("the request is a JSON POST to the group, with the key in x-api-key and no 
   assert.equal(request.headers.authorization, undefined);
   assert.equal(request.headers["content-type"], "application/json");
   assert.equal(request.headers.accept, "application/json");
+});
+
+test("the User-Agent is this repository's name, a slash, and the package version", async (t) => {
+  const lexq = await startFakeLexq(reply.decision());
+  t.after(() => lexq.close());
+  decisionOf(await clientFor(lexq).execute("group-1", { facts: {}, fallback: fallbackValue }));
+  const { version } = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { version: string };
+  assert.equal(lexq.received[0]?.headers["user-agent"], `lexq-sdk-node/${version}`);
 });
 
 test("the group ID is encoded into one path segment", async (t) => {
