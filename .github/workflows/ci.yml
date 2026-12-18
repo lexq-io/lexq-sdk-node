@@ -26,9 +26,12 @@ jobs:
         with:
           persist-credentials: false
 
+      # check-latest takes the newest release of each Node.js line in setup-node's
+      # version list rather than an older one the runner may have cached.
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: ${{ matrix.node }}
+          check-latest: true
           cache: npm
 
       # npm ci fails when the lockfile no longer matches package.json. No package here
