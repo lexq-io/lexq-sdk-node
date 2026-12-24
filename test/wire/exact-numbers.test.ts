@@ -68,12 +68,20 @@ test("numbers, bigints, and Decimals go out as JSON numbers", async (t) => {
   const lexq = await startFakeLexq(reply.decision());
   t.after(() => lexq.close());
   await clientFor(lexq).execute("group-1", {
-    facts: { rate: 0.1, big: 1e21, negative: -0, count: 12345678901234567890n, amount: new Decimal("-1.50"), list: [1, new Decimal("2.0")] },
+    facts: {
+      rate: 0.1,
+      big: 1e21,
+      negative: -0,
+      count: 12345678901234567890n,
+      amount: new Decimal("-1.50"),
+      huge: new Decimal("1E+400"),
+      list: [1, new Decimal("2.0")],
+    },
     fallback: fallbackValue,
   });
   assert.equal(
     lexq.received[0]?.body,
-    '{"facts":{"rate":0.1,"big":1e+21,"negative":0,"count":12345678901234567890,"amount":-1.50,"list":[1,2.0]}}',
+    '{"facts":{"rate":0.1,"big":1e+21,"negative":0,"count":12345678901234567890,"amount":-1.50,"huge":1E+400,"list":[1,2.0]}}',
   );
 });
 

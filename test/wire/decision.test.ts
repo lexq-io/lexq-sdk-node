@@ -150,6 +150,17 @@ test("a layer, the contexts, or a trace list that LexQ sends as null is empty", 
   assert.deepEqual(decision.decisionTraces, []);
 });
 
+test("a trace's enum value can be null or one that the types do not name", async () => {
+  const decision = await decide(
+    `{"traceId":"t",${CALL_FIELDS},"executionTraces":[{"generatedActions":[{"type":null,"parameters":{}},{"type":"NEW_ACTION","parameters":{}}]}],` +
+      '"decisionTraces":[{"status":null,"reasonCode":null},{"status":"NEW_STATUS","reasonCode":"NEW_REASON"}]}',
+  );
+  const types: (string | null)[] = (decision.executionTraces[0]?.generatedActions ?? []).map((action) => action.type);
+  assert.deepEqual(types, [null, "NEW_ACTION"]);
+  const statuses: (string | null)[] = decision.decisionTraces.flatMap((trace) => [trace.status, trace.reasonCode]);
+  assert.deepEqual(statuses, [null, null, "NEW_STATUS", "NEW_REASON"]);
+});
+
 test("an unpaired surrogate that LexQ returns as an escape comes back as that surrogate, at every level", async () => {
   const decision = await decide(
     String.raw`{"traceId":"t",${CALL_FIELDS},"inputFacts":{"a":"x\uD800y","b":{"c":["\uDC00"]}},"inputContexts":{"d":"\uDBFF"},"mutatedFacts":{},"generatedVariables":{}}`,

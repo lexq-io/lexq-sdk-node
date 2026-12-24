@@ -41,6 +41,36 @@ test("an object with toJSON, such as a Date, is written as what toJSON returns",
   assert.equal(encodeBody(facts, undefined), '{"facts":{"at":"2026-11-10T00:00:00.000Z"}}');
 });
 
+test("what toJSON returns is written as it is, as JSON.stringify writes it", () => {
+  const inner = { toJSON: () => "inner" };
+  const facts = { list: { toJSON: () => [1, inner] }, outer: { toJSON: () => ({ a: 1, toJSON: () => "again" }) } };
+  assert.throws(() => encodeBody(facts, undefined), { message: "facts.outer.toJSON is a function, which JSON cannot carry" });
+  assert.equal(encodeBody({ list: facts.list }, undefined), '{"facts":{"list":[1,"inner"]}}');
+});
+
+test("toJSON counts as no level of its own", () => {
+  const inside = (value: unknown, levels: number): unknown => (levels === 0 ? value : [inside(value, levels - 1)]);
+  const date = new Date("2026-11-10T00:00:00.000Z");
+  assert.equal(levels(JSON.parse(encodeBody({ deep: inside(date, MAX_DEPTH - 2) }, undefined))), MAX_DEPTH);
+  const list = { toJSON: () => [1] };
+  assert.equal(levels(JSON.parse(encodeBody({ deep: inside(list, MAX_DEPTH - 3) }, undefined))), MAX_DEPTH);
+  assert.throws(() => encodeBody({ deep: inside(list, MAX_DEPTH - 2) }, undefined), TypeError);
+});
+
+test("an unpaired surrogate in a JSON.rawJSON value goes out as an escape", () => {
+  const { rawJSON } = JSON as JSON & { rawJSON(text: string): unknown };
+  const lone = String.fromCharCode(0xd800);
+  assert.equal(encodeBody({ a: rawJSON(`"x${lone}"`), b: rawJSON('"\\ud800"'), c: rawJSON("1.50") }, undefined), String.raw`{"facts":{"a":"x\ud800","b":"\ud800","c":1.50}}`);
+});
+
+test("a key that is a symbol does not go unnoticed, at any level", () => {
+  const key = Symbol("tier");
+  assert.throws(() => encodeBody({ [key]: "VIP" }, undefined), { name: "TypeError", message: "facts has a key that is a symbol, which JSON cannot carry" });
+  assert.throws(() => encodeBody({}, { a: [{ [key]: undefined }] }), { message: "contexts.a[0] has a key that is a symbol, which JSON cannot carry" });
+  const hidden = Object.defineProperty({ tier: "VIP" }, key, { value: 1, enumerable: false });
+  assert.equal(encodeBody(hidden, undefined), '{"facts":{"tier":"VIP"}}');
+});
+
 /** How many levels a parsed JSON value nests. The outermost brace or bracket is the first. */
 function levels(value: unknown): number {
   if (typeof value !== "object" || value === null) {
@@ -119,6 +149,12 @@ test("a TypeError escapes a format character or an unpaired surrogate in a key",
     name: "TypeError",
     message: "facts.k\\u202e\\u200b\\udb40\\udc41\\ud800 is NaN, which JSON cannot carry",
   });
+});
+
+test("a key path is whole up to its limit", () => {
+  const key = "x".repeat(spec.defaults.maxKeyPathLength - "facts.".length);
+  assert.throws(() => encodeBody({ [key]: Number.NaN }, undefined), { message: `facts.${key} is NaN, which JSON cannot carry` });
+  assert.throws(() => encodeBody({ [`${key}x`]: Number.NaN }, undefined), { message: `facts.${key}... is NaN, which JSON cannot carry` });
 });
 
 test("a TypeError cut short does not split a character in two", () => {

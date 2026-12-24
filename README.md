@@ -40,13 +40,10 @@ The package supports Node.js 22.12 or later. It is an ES module, and CommonJS co
 load it with `require()` as well.
 
 Run the client on a server. It refuses to start in a web page, in a worker that a web
-page starts, and in a React Native app, where the API key would reach everyone who uses
-the page or the app. Keep it out of any other app that runs on its users' own devices,
-such as a desktop app or a mobile app built with neither React Native nor a web view: the
-key would reach those users too, and the client cannot always tell such an app from a
-server. In [CONTRACT.md](CONTRACT.md#not-followed-yet), the item "Where the client starts"
-lists the places where the client starts though it should refuse, and the servers where it
-refuses though it should start.
+page starts, and in a mobile app that it recognizes, where the API key would reach everyone
+who uses the page or the app. Keep it out of any other app that runs on its users' own
+devices, such as a desktop app: the key would reach those users too, and the client cannot
+always tell such an app from a server.
 
 ```ts
 import { LexqClient } from "@lexq/sdk";
@@ -58,6 +55,7 @@ const result = await lexq.execute(groupId, {
   facts: { paymentAmount: 150000, customerTier: "VIP" },
   // A/B routing reads trafficKey from contexts. In facts it is ignored.
   // Make it a surrogate key or a keyed hash, never an email address or a phone number.
+  // Send it as a string: as JSON numbers, 109 and 109.0 can get different versions.
   contexts: { trafficKey: customerId },
   idempotencyKey: `checkout-${orderId}`,
   // What your service does when the call fails: here, no discount.
@@ -118,19 +116,26 @@ answer that ended the call, if an answer did. When that answer reports a failed
 execution that LexQ recorded, such as one that got `P-015`, `traceId` holds the trace ID
 of its record: store it as you would a decision's `traceId`. A `500` with `C-004`
 carries no trace ID. `attempts` lists every attempt, and `idempotencyKey` holds the key
-the call used, unless the key itself was refused. The message is one line, apart from
-the cases [CONTRACT.md](CONTRACT.md#not-followed-yet) lists under Errors, and can
-include LexQ's own message, but never the API key or a raw response body. When the
-client refuses a value in the facts or the contexts, the message names it by its key
-path, such as `facts.items[3]`, instead of quoting it. The package logs nothing itself.
+the call used, unless the key itself was refused. The message is one line and can include
+LexQ's own message, but never the API key or a raw response body. When the client refuses a
+value in the facts or the contexts, the message names it by its key path, such as
+`facts.items[3]`, instead of quoting it. The package logs nothing itself.
 
 By default a call has a 15-second deadline and 10 seconds per attempt. Set `timeoutMs`
-lower for a request that cannot wait that long. When the deadline cuts off a call after
-its request was sent, LexQ may still finish and bill the decision. If it succeeded,
-repeating the call within 24 hours with the error's `idempotencyKey` returns it instead
-of running it again, unless a fault on LexQ's side keeps LexQ from finding it.
+lower for a request that cannot wait that long. Keep it longer than it takes to open a
+connection to LexQ and get an answer: a call that finds no open connection free has to
+open one first. When the deadline cuts off a call after its request was sent, LexQ may
+still finish and bill the decision. If it succeeded, repeating the call within 24 hours
+with the error's `idempotencyKey` returns it instead of running it again, unless a fault
+on LexQ's side keeps LexQ from finding it.
 [Retrying a Failed Call](https://docs.lexq.io/api/execution#retrying-a-failed-call) says
 what a repeat gets otherwise.
+
+To cancel a call, pass an `AbortSignal` as `signal`. When it aborts, the client stops the
+attempt in flight, and `execute` rejects with the signal's `reason` without running the
+fallback. LexQ may still finish and bill a decision whose request was already sent. The
+rejection does not say which idempotency key the call used, so pass your own
+`idempotencyKey` when you may cancel a call but still want its decision.
 
 A call that makes an attempt counts toward the circuit breaker when its deadline runs out,
 or its last attempt times out, cannot connect, loses its connection, gets a reply the
@@ -138,6 +143,13 @@ client cannot read as HTTP, or gets a 5xx that does not carry `P-003`. `P-003` m
 action of one of your rules failed, not that LexQ is down. By default, after 5 counted
 calls in a row, calls go straight to the fallback for 10 seconds, and then one trial call
 goes through while the others still get the fallback.
+
+The client keeps connections open between calls, each for at most 30 seconds without use.
+They do not keep the process running. When Node.js runs with `NODE_USE_ENV_PROXY=1` or
+`--use-env-proxy`, the client connects through the proxy that the environment variable
+`HTTPS_PROXY` names, or `HTTP_PROXY` when that is not set, unless `NO_PROXY` lists LexQ's
+host. It cannot use a SOCKS proxy. The client does not use `fetch`, so a global `fetch` that
+you replace, or a dispatcher that you set for it, does not apply.
 
 The options are documented on `ClientOptions` and `ExecuteOptions` in the type
 definitions.

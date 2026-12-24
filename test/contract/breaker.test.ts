@@ -17,7 +17,7 @@ import {
 } from "../support/fake-lexq.ts";
 import { spec } from "../support/spec.ts";
 
-const { breakerThreshold, maxAttempts } = spec.defaults;
+const { breakerCooldownMs, breakerThreshold, maxAttempts } = spec.defaults;
 const failing = { facts: {}, retry: false, fallback: fallbackValue } as const;
 // A deadline this short runs out before the first attempt, so the call sends nothing.
 const noTime = { ...failing, timeoutMs: Number.MIN_VALUE } as const;
@@ -33,6 +33,22 @@ test("the breaker is on by default and opens at its threshold, so calls skip the
   assert.equal(error.reason, "breaker_open");
   assert.deepEqual(error.attempts, []);
   assert.equal(lexq.received.length, breakerThreshold);
+});
+
+test("the breaker lets a trial through after its default cool-down, and not before", async (t) => {
+  const failures = Array.from({ length: breakerThreshold }, () => reply.unavailable());
+  const lexq = await startFakeLexq(reply.unavailable(), ...failures.slice(1), reply.decision());
+  t.after(() => lexq.close());
+  const client = clientFor(lexq);
+  for (let call = 1; call <= breakerThreshold; call += 1) {
+    await client.execute("group-1", failing);
+  }
+  const openedAt = performance.now();
+  let now = openedAt + breakerCooldownMs - 100;
+  t.mock.method(performance, "now", () => now);
+  assert.equal(lexqErrorOf(await client.execute("group-1", failing)).reason, "breaker_open");
+  now = openedAt + breakerCooldownMs;
+  decisionOf(await client.execute("group-1", failing));
 });
 
 test("the breaker counts calls, not attempts", async (t) => {

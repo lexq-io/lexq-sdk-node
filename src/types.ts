@@ -74,8 +74,9 @@ export interface ExecuteOptions<T> {
   /**
    * Request metadata, recorded with the execution. Put the A/B routing key here as
    * `trafficKey`: LexQ reads `contexts.trafficKey`, and a `trafficKey` in `facts` is ignored,
-   * so the test version receives no traffic. Values your rules read belong in `facts`.
-   * Keep personal data out of it.
+   * so the test version receives no traffic. Send `trafficKey` as a string: LexQ routes a
+   * JSON number by the way it is written, so `109` and `109.0` can get different versions.
+   * Values your rules read belong in `facts`. Keep personal data out of `contexts`.
    */
   readonly contexts?: InputFacts | undefined;
   /**
@@ -97,6 +98,14 @@ export interface ExecuteOptions<T> {
   readonly timeoutMs?: number | undefined;
   /** `false` turns retries off for this call, and `true` turns them on. */
   readonly retry?: boolean | undefined;
+  /**
+   * Cancels the call when it aborts. The call then rejects with the signal's `reason`, without
+   * the fallback, and does not count toward the circuit breaker. LexQ may still finish and bill
+   * a decision whose request was already sent. A canceled call does not report the idempotency
+   * key it used, so pass your own `idempotencyKey` when you may cancel a call but still want
+   * its decision.
+   */
+  readonly signal?: AbortSignal | undefined;
 }
 
 /**
@@ -164,8 +173,11 @@ export interface ExecutionTrace {
 
 /** An action a rule defines. */
 export interface RuleAction {
-  /** For example `MUTATE_FACT`, `SET_FACT`, or `BLOCK`. */
-  readonly type: string;
+  /**
+   * For example `MUTATE_FACT`, `SET_FACT`, or `BLOCK`. LexQ can add more. During a LexQ release,
+   * a repeat that LexQ answers from the idempotency key can have `null` for a new one.
+   */
+  readonly type: string | null;
   /** The action's settings, such as `targetVar` and `operand`. */
   readonly parameters: Facts;
 }
@@ -173,7 +185,8 @@ export interface RuleAction {
 /**
  * Why one rule LexQ evaluated fired or did not.
  * [Decision Trace](https://docs.lexq.io/guides/policy-rules#decision-trace) lists every status
- * and reason code.
+ * and reason code. LexQ can add more. During a LexQ release, a repeat that LexQ answers from the
+ * idempotency key can have `null` for a new one.
  */
 export interface DecisionTrace {
   readonly ruleId: string;
@@ -181,9 +194,9 @@ export interface DecisionTrace {
   readonly policyGroupId: string;
   readonly policyVersionId: string;
   /** For example `SELECTED` when the rule fired and its actions ran, or `NO_MATCH`. */
-  readonly status: string;
+  readonly status: string | null;
   /** For example `FINAL_WINNER` or `CONDITION_MISMATCH`. */
-  readonly reasonCode: string;
+  readonly reasonCode: string | null;
   /**
    * More about the reason, such as the rule that won when this one lost a competition, or
    * why a condition could not be evaluated. Often `null`.

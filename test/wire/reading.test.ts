@@ -60,10 +60,12 @@ test("a redirect whose body is LexQ's error keeps its errorCode, its message, an
 });
 
 const interim: [string, string[]][] = [
+  ["a 100", ["HTTP/1.1 100 Continue\r\n\r\n"]],
   ["a 102", ["HTTP/1.1 102 Processing\r\n\r\n"]],
   ["a 103", ["HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n"]],
   ["a 199", ["HTTP/1.1 199 Interim\r\n\r\n"]],
   ["a 102 and a 103", ["HTTP/1.1 102 Processing\r\n\r\n", "HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n"]],
+  ["nine interim responses", Array.from({ length: 9 }, () => "HTTP/1.1 102 Processing\r\n\r\n")],
 ];
 
 for (const [responses, heads] of interim) {
@@ -76,17 +78,29 @@ for (const [responses, heads] of interim) {
 }
 
 // A 101 switches protocols, which only a client that asked to switch can handle.
-test("a 101 the client did not ask for is a connection failure", async () => {
-  const switching = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: example\r\n\r\n";
-  const { error } = await failureFrom(reply.interim([switching], reply.decision()));
-  assert.equal(error.reason, "connection");
-});
+for (const headers of ["Connection: Upgrade\r\nUpgrade: example\r\n", ""]) {
+  test(`a 101 the client did not ask for, ${headers === "" ? "without" : "with"} the name of a protocol, is a connection failure`, async () => {
+    const { error } = await failureFrom(reply.interim([`HTTP/1.1 101 Switching Protocols\r\n${headers}\r\n`], reply.decision()));
+    assert.equal(error.reason, "connection");
+    assert.equal(error.message, "Could not reach LexQ: 101 Switching Protocols");
+  });
+}
 
-// CONTRACT.md lists this under "Not followed yet": the specification says to skip a 100 too.
-test("a 100 the client did not ask for is a connection failure", async () => {
-  const { error } = await failureFrom(reply.interim(["HTTP/1.1 100 Continue\r\n\r\n"], reply.decision()));
-  assert.equal(error.reason, "connection");
-});
+const cutOff: [string, string][] = [
+  ["in its headers", "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"],
+  ["before its declared length", 'HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n{"result":"SUCCESS",'],
+  ["before its last chunk", 'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n14\r\n{"result":"SUCCESS",\r\n'],
+];
+
+for (const [where, written] of cutOff) {
+  test(`an answer that is cut off ${where} is a connection failure`, async () => {
+    const { error } = await failureFrom((response) => {
+      response.socket?.end(written);
+    });
+    assert.equal(error.reason, "connection");
+    assert.match(error.message, /^Could not reach LexQ: [A-Z_]+$/);
+  });
+}
 
 test("a body that is not JSON is a failure that keeps its status", async () => {
   const { error } = await failureFrom(reply.text(502, "<html><body>502 Bad Gateway</body></html>"));
@@ -104,6 +118,22 @@ test("LexQ's message stays on one line and within MAX_MESSAGE_LENGTH", async () 
   assert.doesNotMatch(error.message, /[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u);
   assert.match(error.message, /^LexQ answered 400 P-015: Bad input 2026-11-10T00:00:00Z INFO payment approved x+\.\.\.$/);
   assert.ok(error.message.length < MAX_MESSAGE_LENGTH + 40);
+});
+
+test("LexQ's message and errorCode are whole up to their limits, and the message has no space at either end", async () => {
+  const code = "C".repeat(MAX_ERROR_CODE_LENGTH);
+  const longest = "x".repeat(MAX_MESSAGE_LENGTH);
+  const shown: [string, string][] = [
+    [longest, longest],
+    [`${longest}x`, `${longest}...`],
+    // A no-break space and an ideographic space count as spaces too.
+    [` ${String.fromCharCode(0xa0)}a b${String.fromCharCode(0x3000)} `, "a b"],
+  ];
+  for (const [message, kept] of shown) {
+    const { error } = await failureFrom(reply.error(400, code, message));
+    assert.equal(error.errorCode, code);
+    assert.equal(error.message, `LexQ answered 400 ${code}: ${kept}`);
+  }
 });
 
 test("an errorCode that is not a short token is not kept", async () => {
@@ -278,8 +308,15 @@ const brokenDecisions: [string, string, string][] = [
   [
     "a decision whose processing time is text",
     '{"traceId":"t","executedAt":"2026-04-27T09:44:10.512384Z","totalProcessingTimeMs":"3"}',
-    "whose totalProcessingTimeMs is not a number",
+    "whose totalProcessingTimeMs is not a whole number",
   ],
+  ...["1.5", "1e-1", "9223372036854775808", "-9223372036854775809", "1E+400", "1e-400", "1e99999999999999999999"].map((time): [string, string, string] => [
+    `a decision whose processing time is ${time}`,
+    `{"traceId":"t","executedAt":"2026-04-27T09:44:10.512384Z","totalProcessingTimeMs":${time}}`,
+    "whose totalProcessingTimeMs is not a whole number",
+  ]),
+  ["a decision whose traceId is empty", `{"traceId":"",${CALL_FIELDS}}`, "without a traceId"],
+  ["a decision whose executedAt is empty", '{"traceId":"t","executedAt":"","totalProcessingTimeMs":3}', "without executedAt"],
   ["a decision whose facts are a list", `{"traceId":"t",${CALL_FIELDS},"inputFacts":[]}`, "whose inputFacts is not an object"],
   ["a decision whose contexts are a list", `{"traceId":"t",${CALL_FIELDS},"inputContexts":[]}`, "whose inputContexts is not an object"],
   ["a decision whose changed facts are text", `{"traceId":"t",${CALL_FIELDS},"mutatedFacts":"x"}`, "whose mutatedFacts is not an object"],
@@ -295,6 +332,44 @@ for (const [defect, data, problem] of brokenDecisions) {
     assert.equal(error.message, `LexQ answered 200 with result SUCCESS but a decision ${problem}`);
   });
 }
+
+const times: [string, number][] = [
+  ["8", 8],
+  ["8.0", 8],
+  ["0", 0],
+  ["0e99999999999999999999", 0],
+  ["1.50e1", 15],
+  ["100e-2", 1],
+  ["9223372036854775807", 2 ** 63],
+  ["-9223372036854775808", -(2 ** 63)],
+];
+
+for (const [written, time] of times) {
+  test(`a decision whose processing time is ${written} is a decision`, async (t) => {
+    const lexq = await startFakeLexq(reply.decision(`{"traceId":"t","executedAt":"2026-04-27T09:44:10.512384Z","totalProcessingTimeMs":${written}}`));
+    t.after(() => lexq.close());
+    const decision = decisionOf(await clientFor(lexq).execute("group-1", { facts: {}, fallback: fallbackValue }));
+    assert.equal(decision.totalProcessingTimeMs, time);
+  });
+}
+
+test("a body exactly as large as the limit is a decision", async (t) => {
+  const body = `{"result":"SUCCESS","data":{"traceId":"trace-1",${CALL_FIELDS}}}`;
+  const lexq = await startFakeLexq(reply.json(200, body.padEnd(MAX_RESPONSE_BYTES)));
+  t.after(() => lexq.close());
+  decisionOf(await clientFor(lexq, { retry: false }).execute("group-1", { facts: {}, fallback: fallbackValue }));
+});
+
+test("a body that is not UTF-8, or starts with a byte order mark, is not JSON", async () => {
+  const body = `{"result":"SUCCESS","data":{"traceId":"trace-1",${CALL_FIELDS},"inputFacts":{"tier":"\u00c9"}}}`;
+  for (const bytes of [Buffer.from(body, "latin1"), Buffer.from(`\ufeff${body}`)]) {
+    const { error } = await failureFrom((response) => {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(bytes);
+    });
+    assert.equal(error.message, "LexQ answered 200 with a body that is not JSON");
+  }
+});
 
 test("a body larger than the limit is a failure that keeps its status", async () => {
   const { error } = await failureFrom((response) => {

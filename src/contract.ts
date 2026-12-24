@@ -40,7 +40,7 @@ export const BREAKER_COOLDOWN_MS = 10000;
 export const MAX_RESPONSE_BYTES = 16777216;
 
 /** How many levels a response body may nest, counting its outermost braces as the first. */
-export const MAX_RESPONSE_NESTING_DEPTH = 512;
+export const MAX_RESPONSE_NESTING_DEPTH = 64;
 
 /** The longest number a response body may hold, in characters, counting its sign, decimal point, and exponent. */
 export const MAX_RESPONSE_NUMBER_LENGTH = 10000;
@@ -58,4 +58,4 @@ export const MAX_ERROR_CODE_LENGTH = 32;
 export const MAX_TRACE_ID_LENGTH = 64;
 
 /** The `User-Agent` the client sends: this repository's name, a slash, and the package version. */
-export const USER_AGENT = "lexq-sdk-node/0.3.0";
+export const USER_AGENT = "lexq-sdk-node/0.4.0";

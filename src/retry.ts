@@ -1,9 +1,17 @@
 import { BACKOFF, KEY_IN_USE_WAIT, RATE_LIMIT_WAIT } from "./contract.ts";
 
-// IMF-fixdate, the date form RFC 9110 has servers send, such as "Tue, 10 Nov 2026 00:00:05 GMT".
-// Date.parse alone also accepts text such as "-1".
-const HTTP_DATE =
-  /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), [0-9]{2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) [0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2} GMT$/;
+// The three forms of a date that RFC 9110 has a recipient accept. A leap second is second 60.
+const TIME = "(?<hour>[01][0-9]|2[0-3]):(?<minute>[0-5][0-9]):(?<second>[0-5][0-9]|60)";
+const HTTP_DATES = [
+  // Tue, 10 Nov 2026 00:00:05 GMT
+  new RegExp(`^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), (?<day>[0-9]{2}) (?<month>[A-Z][a-z]{2}) (?<year>[0-9]{4}) ${TIME} GMT$`),
+  // Tuesday, 10-Nov-26 00:00:05 GMT
+  new RegExp(`^(?:Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)day, (?<day>[0-9]{2})-(?<month>[A-Z][a-z]{2})-(?<year>[0-9]{2}) ${TIME} GMT$`),
+  // Tue Nov 10 00:00:05 2026, with a space in front of a day of one digit
+  new RegExp(`^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (?<month>[A-Z][a-z]{2}) (?<day>[ 0-9][0-9]) ${TIME} (?<year>[0-9]{4})$`),
+];
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const FIFTY_YEARS_MS = 50 * 365.25 * 24 * 60 * 60 * 1000;
 
 /** A random time in the range. The random part keeps many clients from retrying at the same moment. */
 function within(range: { readonly minMs: number; readonly maxMs: number }, random: () => number): number {
@@ -38,9 +46,27 @@ export function parseRetryAfter(header: string | null, nowMs: number): number | 
   if (/^[0-9]+$/.test(value)) {
     return Number(value) * 1000;
   }
-  if (!HTTP_DATE.test(value)) {
+  const at = parseDate(value, nowMs);
+  return at === undefined ? undefined : Math.max(0, at - nowMs);
+}
+
+/** Reads an HTTP date, in milliseconds since 1970. */
+function parseDate(text: string, nowMs: number): number | undefined {
+  const parts = HTTP_DATES.map((form) => form.exec(text)?.groups).find((groups) => groups !== undefined);
+  if (parts === undefined) {
     return undefined;
   }
-  const at = Date.parse(value);
-  return Number.isNaN(at) ? undefined : Math.max(0, at - nowMs);
+  const month = MONTHS.indexOf(parts.month ?? "");
+  const [day, hour, minute, second] = [Number(parts.day), Number(parts.hour), Number(parts.minute), Number(parts.second)];
+  let year = Number(parts.year);
+  if (parts.year?.length === 2) {
+    const thisYear = new Date(nowMs).getUTCFullYear();
+    year += thisYear - (thisYear % 100);
+    if (Date.UTC(year, month, day, hour, minute, second) - nowMs > FIFTY_YEARS_MS) {
+      // RFC 9110: a year of two digits that looks more than 50 years ahead is in the past.
+      year -= 100;
+    }
+  }
+  // A day that does not exist, such as February 31, lands in another month.
+  return new Date(Date.UTC(year, month, day)).getUTCMonth() === month ? Date.UTC(year, month, day, hour, minute, second) : undefined;
 }

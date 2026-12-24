@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { answered, isRecord, sendAttempt, type AttemptOutcome, type PreparedRequest } from "./attempt.ts";
 import { CircuitBreaker } from "./breaker.ts";
+import { Connections } from "./connections.ts";
 import {
   ATTEMPT_TIMEOUT_MS,
   BASE_URL,
@@ -9,12 +10,14 @@ import {
   BREAKER_THRESHOLD,
   DEADLINE_MS,
   MAX_ATTEMPTS,
+  MAX_MESSAGE_LENGTH,
   USER_AGENT,
 } from "./contract.ts";
 import { Decimal } from "./decimal.ts";
 import { LexqError, type Attempt } from "./errors.ts";
 import { encodeBody } from "./json.ts";
 import { backoff, keyInUseWait, rateLimitWait } from "./retry.ts";
+import { cut, spaced } from "./text.ts";
 import type {
   ClientOptions,
   DecisionResult,
@@ -31,7 +34,7 @@ const MAX_TIMER_MS = 2_147_483_647;
 const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 // Printable ASCII with no spaces, which is what a LexQ API key is.
 const API_KEY = /^[\x21-\x7E]+$/;
-// Printable ASCII with no space at either end. fetch would trim the ends, and the key
+// Printable ASCII with no space at either end. A space there would not reach LexQ, and the key
 // LexQ stored would no longer be the one the error carries.
 const HEADER_SAFE = /^[\x21-\x7E](?:[\x20-\x7E]*[\x21-\x7E])?$/;
 const encoder = new TextEncoder();
@@ -51,16 +54,15 @@ const encoder = new TextEncoder();
 export class LexqClient {
   readonly #apiKey: string;
   readonly #endpoint: string;
+  readonly #connections: Connections;
   readonly #timeoutMs: number;
   readonly #attemptTimeoutMs: number;
   readonly #retry: boolean;
   readonly #breaker: CircuitBreaker | undefined;
 
   /**
-   * @throws {Error} In a web page, in a worker that a web page starts, and in a React Native
-   * app, where the API key would reach everyone who uses the page or the app. The constructor
-   * also throws on a server where `window` and `document` both exist, and it does not throw in
-   * a worker where `process.versions.node` is a string, even in one that a web page starts.
+   * @throws {Error} In a web page, in a worker that a web page starts, and in a mobile app that
+   * the client recognizes, where the API key would reach everyone who uses the page or the app.
    * @throws {TypeError} When an option has the wrong type or range.
    */
   constructor(options: ClientOptions) {
@@ -76,6 +78,7 @@ export class LexqClient {
     }
     this.#apiKey = options.apiKey;
     this.#endpoint = endpoint(options.baseUrl ?? BASE_URL);
+    this.#connections = Connections.to(new URL(this.#endpoint));
     this.#timeoutMs = milliseconds("timeoutMs", options.timeoutMs) ?? DEADLINE_MS;
     this.#attemptTimeoutMs = milliseconds("attemptTimeoutMs", options.attemptTimeoutMs) ?? ATTEMPT_TIMEOUT_MS;
     this.#retry = flag("retry", options.retry) ?? true;
@@ -87,10 +90,10 @@ export class LexqClient {
    * `POST /api/v1/execution/groups/{groupId}`.
    *
    * Resolves with LexQ's decision, or with the fallback's value and the reason it was
-   * needed. It rejects in three cases: the fallback throws; the fallback is missing or an
+   * needed. It rejects in four cases: the fallback throws; the fallback is missing or an
    * argument or option has the wrong type or range, which it reports before sending
-   * anything; or a getter, a `toJSON` method, or a proxy in the facts or contexts throws
-   * something other than a `TypeError`.
+   * anything; `signal` aborts; or a getter, a `toJSON` method, or a proxy in the facts or
+   * contexts throws something other than a `TypeError`.
    */
   async execute<T>(groupId: string, options: ExecuteOptions<T>): Promise<ExecuteResult<T>> {
     if (typeof groupId !== "string" || groupId === "") {
@@ -105,7 +108,7 @@ export class LexqClient {
     if (typeof options !== "object" || options === null) {
       throw new TypeError("execute needs an options object with facts and a fallback");
     }
-    const { fallback } = options;
+    const { fallback, signal } = options;
     if (typeof fallback !== "function") {
       throw new TypeError("fallback is required: the value your service uses when the call fails");
     }
@@ -118,8 +121,14 @@ export class LexqClient {
     if (options.idempotencyKey !== undefined && typeof options.idempotencyKey !== "string") {
       throw new TypeError("idempotencyKey must be a string");
     }
+    if (signal !== undefined && !isAbortSignal(signal)) {
+      throw new TypeError("signal must be an AbortSignal");
+    }
     const timeoutMs = milliseconds("timeoutMs", options.timeoutMs) ?? this.#timeoutMs;
     const retry = flag("retry", options.retry) ?? this.#retry;
+    if (signal?.aborted) {
+      throw signal.reason;
+    }
 
     const idempotencyKey = options.idempotencyKey ?? randomUUID();
     if (!HEADER_SAFE.test(idempotencyKey)) {
@@ -154,13 +163,13 @@ export class LexqClient {
     }
     let ending: DecisionResult | LexqError;
     try {
-      ending = await this.#send(groupId, body, idempotencyKey, timeoutMs, retry);
+      ending = await this.#send(groupId, body, idempotencyKey, timeoutMs, retry, signal);
     } catch (error) {
       this.#breaker?.release(permit);
       throw error;
     }
     if (ending instanceof LexqError && ending.attempts.length === 0) {
-      // The deadline ran out before the first attempt. A call that sent nothing leaves the
+      // The deadline ran out before the first attempt. A call that made no attempt leaves the
       // count as it was, and the trial to the next call.
       this.#breaker?.release(permit);
     } else {
@@ -175,9 +184,11 @@ export class LexqClient {
     idempotencyKey: string,
     timeoutMs: number,
     retry: boolean,
+    signal: AbortSignal | undefined,
   ): Promise<DecisionResult | LexqError> {
     const request: PreparedRequest = {
-      url: this.#endpoint + encodeURIComponent(groupId),
+      connections: this.#connections,
+      url: new URL(this.#endpoint + encodeURIComponent(groupId)),
       headers: {
         accept: "application/json",
         "content-type": "application/json",
@@ -191,7 +202,12 @@ export class LexqClient {
     const attempts: Attempt[] = [];
     // Whether the call has made its one retry after an attempt LexQ may have run.
     let retriedOnce = false;
+    // Whether the connection of an earlier attempt may be lost. The next attempts then use a new one.
+    let fresh = false;
     for (;;) {
+      if (signal?.aborted) {
+        throw signal.reason;
+      }
       const left = deadlineAt - performance.now();
       if (left <= 0) {
         return deadline(timeoutMs, attempts, idempotencyKey);
@@ -199,7 +215,7 @@ export class LexqClient {
       // With retries off, the one attempt has the whole deadline.
       const limit = retry ? Math.min(this.#attemptTimeoutMs, left) : left;
       const startedAt = performance.now();
-      let outcome: AttemptOutcome = await sendAttempt(request, limit);
+      let outcome: AttemptOutcome = await sendAttempt(request, limit, fresh, signal);
       const durationMs = Math.round(performance.now() - startedAt);
       if (outcome.kind === "decision") {
         const decision = toDecision(outcome.data);
@@ -229,7 +245,22 @@ export class LexqClient {
         return failure(outcome, limit, attempts, idempotencyKey);
       }
       retriedOnce ||= next.once;
-      await sleep(next.waitMs);
+      fresh ||= next.once && (outcome.kind === "response" || outcome.opened);
+      await wait(next.waitMs, signal);
+    }
+  }
+}
+
+/** Waits, or throws the signal's reason when the caller cancels first. */
+async function wait(ms: number, signal: AbortSignal | undefined): Promise<void> {
+  const until = performance.now() + ms;
+  // A Node.js timer counts from when the event loop last looked at the clock, so in a busy process it
+  // can fire early.
+  for (let left = ms; left > 0; left = until - performance.now()) {
+    try {
+      await sleep(left, undefined, { signal });
+    } catch {
+      throw signal?.reason;
     }
   }
 }
@@ -300,10 +331,15 @@ function countsAgainstBreaker(error: LexqError): boolean {
 
 /**
  * A request the client would not send. The TypeError that stopped it says what to change, so
- * it is the error's cause and its message.
+ * it is the error's cause and its message. A getter or a toJSON method can have thrown it, so
+ * the message goes on one line and is cut.
  */
 function invalidInput(cause: TypeError, idempotencyKey: string | undefined): LexqError {
-  return new LexqError(cause.message, { reason: "invalid_input", attempts: [], idempotencyKey, cause });
+  return new LexqError(oneLine(cause.message), { reason: "invalid_input", attempts: [], idempotencyKey, cause });
+}
+
+function oneLine(text: string): string {
+  return cut(spaced(text), MAX_MESSAGE_LENGTH);
 }
 
 function deadline(timeoutMs: number, attempts: readonly Attempt[], idempotencyKey: string): LexqError {
@@ -329,8 +365,8 @@ function failure(
       });
     case "connection":
       // The error that ended the attempt is not kept as `cause`: when what came back is not
-      // valid HTTP, that error's cause chain holds the bytes, which a `LexqError` never carries.
-      return new LexqError(connectionMessage(outcome.cause), {
+      // valid HTTP, that error holds the bytes, which a `LexqError` never carries.
+      return new LexqError(`Could not reach LexQ: ${oneLine(outcome.failure)}`, {
         reason: "connection",
         attempts,
         idempotencyKey,
@@ -349,11 +385,6 @@ function failure(
   }
 }
 
-function connectionMessage(cause: unknown): string {
-  const code = (cause as { cause?: { code?: unknown } } | undefined)?.cause?.code;
-  return typeof code === "string" ? `Could not reach LexQ: ${code}` : "Could not reach LexQ";
-}
-
 /**
  * LexQ's decision with every field LexQ returned, or what is wrong with it. The trace entries
  * are passed on as LexQ wrote them: the client computes nothing from them, so it checks only
@@ -367,8 +398,9 @@ function toDecision(data: Readonly<Record<string, unknown>>): DecisionResult | s
   if (typeof executedAt !== "string" || executedAt === "") {
     return "without executedAt";
   }
-  if (!(totalProcessingTimeMs instanceof Decimal)) {
-    return "whose totalProcessingTimeMs is not a number";
+  const processingTime = totalProcessingTimeMs instanceof Decimal ? wholeNumber(totalProcessingTimeMs) : undefined;
+  if (processingTime === undefined) {
+    return "whose totalProcessingTimeMs is not a whole number";
   }
   const inputFacts = layer(data.inputFacts);
   if (!inputFacts) {
@@ -403,7 +435,7 @@ function toDecision(data: Readonly<Record<string, unknown>>): DecisionResult | s
     source: "lexq",
     traceId,
     executedAt,
-    totalProcessingTimeMs: totalProcessingTimeMs.toNumber(),
+    totalProcessingTimeMs: processingTime,
     inputFacts,
     inputContexts,
     mutatedFacts,
@@ -411,6 +443,27 @@ function toDecision(data: Readonly<Record<string, unknown>>): DecisionResult | s
     executionTraces,
     decisionTraces,
   };
+}
+
+/** The number when it is whole and a signed 64-bit integer can hold it, such as 8 or 8.0, or undefined. */
+function wholeNumber({ text }: Decimal): number | undefined {
+  const [number = "", exponent = "0"] = text.toLowerCase().split("e");
+  const [whole = "", fraction = ""] = number.replace("-", "").split(".");
+  const digits = whole + fraction;
+  let end = digits.length;
+  while (end > 0 && digits[end - 1] === "0") {
+    end -= 1;
+  }
+  // How many zeros follow the digits before `end` when the number is written in full.
+  const zeros = Number(exponent) - fraction.length + digits.length - end;
+  if (end === 0) {
+    return 0;
+  }
+  if (zeros < 0 || zeros > 18) {
+    return undefined;
+  }
+  const value = BigInt(digits.slice(0, end)) * 10n ** BigInt(zeros) * (text.startsWith("-") ? -1n : 1n);
+  return BigInt.asIntN(64, value) === value ? Number(value) : undefined;
 }
 
 /** A fact layer or the contexts, or undefined when it is not an object. A missing one is empty. */
@@ -440,24 +493,28 @@ async function settle<T>(fallback: ExecuteOptions<T>["fallback"], error: LexqErr
  */
 function keyExposure(): string | undefined {
   const scope = globalThis as Record<string, unknown>;
-  if ("window" in scope && "document" in scope) {
+  const runtime = scope.process as
+    | { readonly getBuiltinModule?: unknown; readonly platform?: unknown; readonly versions?: { readonly electron?: unknown } }
+    | null
+    | undefined;
+  // Code can define window and document on a server to render pages, and a worker that the
+  // web-worker package starts in Node.js has importScripts. A page can have a process object too,
+  // but none that gives out Node.js's own modules, except in some desktop apps, such as Electron's.
+  const server = typeof runtime?.getBuiltinModule === "function" && typeof runtime.versions?.electron !== "string";
+  if (!server && "window" in scope && "document" in scope) {
     return "in a web page, the API key would reach every visitor";
   }
-  // Every worker that a web page starts has importScripts, module workers included. The client
-  // still starts in a worker where process.versions.node is also a string, because a worker
-  // that the web-worker package starts in Node.js has importScripts and a string
-  // process.versions.node, and the client must start there. This check does not look at the
-  // global object's class, because some server runtimes use the class names that browsers use:
-  // the constructor of a Deno worker's global object is DedicatedWorkerGlobalScope, and that of
-  // a Cloudflare Worker's is ServiceWorkerGlobalScope.
-  const node = (scope.process as { readonly versions?: { readonly node?: unknown } } | null | undefined)?.versions?.node;
-  if (typeof scope.importScripts === "function" && typeof node !== "string") {
+  // Every worker that a web page starts has importScripts, module workers included. This check
+  // does not look at the global object's class, because some server runtimes use the class names
+  // that browsers use: that of a Deno worker's global object is DedicatedWorkerGlobalScope.
+  if (!server && typeof scope.importScripts === "function") {
     return "in a worker that a web page starts, the API key would reach every visitor to the page";
   }
-  // React Native sets navigator.product when the app starts.
+  // React Native sets navigator.product when the app starts. An app that runs Node.js itself on a
+  // phone has the phone's platform.
   const product = (scope.navigator as { readonly product?: unknown } | null | undefined)?.product;
-  if (product === "ReactNative") {
-    return "in a React Native app, the API key would reach every user of the app";
+  if (product === "ReactNative" || runtime?.platform === "android" || runtime?.platform === "ios") {
+    return "in a mobile app, the API key would reach every user of the app";
   }
   return undefined;
 }
@@ -512,6 +569,11 @@ function milliseconds(name: string, value: unknown): number | undefined {
     throw new TypeError(`${name} must be a number of milliseconds above 0 and at most ${MAX_TIMER_MS}`);
   }
   return value;
+}
+
+function isAbortSignal(value: unknown): boolean {
+  const signal = value as Partial<AbortSignal> | null;
+  return typeof signal === "object" && typeof signal?.aborted === "boolean" && typeof signal.addEventListener === "function";
 }
 
 function flag(name: string, value: unknown): boolean | undefined {

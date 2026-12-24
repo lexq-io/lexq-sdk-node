@@ -44,8 +44,8 @@ const CLASS_NAME = /^[A-Za-z_$][\w$]{0,99}$/;
  * value does not match, while a key left out of `facts` that an enabled rule reads fails
  * with `P-015`. An object entry whose value is undefined is left out, as JSON.stringify
  * does. Anything JSON cannot carry as written throws a TypeError naming where it is: NaN,
- * Infinity, a missing list element, a function, a symbol, a Map or another object that
- * is not plain, or a structure that contains itself.
+ * Infinity, a missing list element, a function, a symbol, a key that is a symbol, a Map or
+ * another object that is not plain, or a structure that contains itself.
  */
 export function encodeBody(facts: object, contexts: object | undefined): string {
   const fields = [`"facts":${encodeEntries(facts, "facts")}`];
@@ -62,8 +62,7 @@ export function encodeBody(facts: object, contexts: object | undefined): string 
  * than MAX_RESPONSE_NUMBER_LENGTH characters, its sign, decimal point, and exponent included.
  * Brackets and digits inside a string do not count. The check reads the text before
  * decodeBody does, so no value is built from a body past either limit: JSON.parse builds an
- * object for every level, and with a reviver, deep enough nesting overflows the stack (2,300
- * levels did in a call through version 0.2.1 of this package, on Node.js 24.22.1 on macOS).
+ * object for every level, and with a reviver, deep enough nesting overflows the stack.
  * Whether the text is JSON at all is left to decodeBody.
  */
 export function responseLimitProblem(text: string): string | undefined {
@@ -132,18 +131,24 @@ function reviveNumber(_key: string, value: unknown, context?: { readonly source?
   return typeof value === "number" && context?.source !== undefined ? new Decimal(context.source) : value;
 }
 
-function encodeEntries(object: object, path: string): string {
+/** Writes a plain object whose values are at the level `depth`. */
+function encodeEntries(object: object, path: string, depth = ENTRY_LEVEL, ancestors = new Set<object>([object])): string {
+  if (Object.getOwnPropertySymbols(object).some((key) => Object.prototype.propertyIsEnumerable.call(object, key))) {
+    throw unsendable(path, "has a key that is a symbol, which JSON cannot carry");
+  }
   const entries: string[] = [];
   for (const [key, value] of Object.entries(object)) {
     if (value === undefined) {
       continue;
     }
-    entries.push(`${JSON.stringify(key)}:${encodeValue(value, `${path}.${key}`, ENTRY_LEVEL, new Set([object]))}`);
+    entries.push(`${JSON.stringify(key)}:${encodeValue(value, `${path}.${key}`, depth, ancestors)}`);
   }
   return `{${entries.join(",")}}`;
 }
 
-function encodeValue(value: unknown, path: string, depth: number, ancestors: Set<object>): string {
+function encodeValue(given: unknown, path: string, depth: number, ancestors: Set<object>): string {
+  // What JSON.stringify does with a Date: write what toJSON returns.
+  const value = hasToJSON(given) ? given.toJSON() : given;
   switch (typeof value) {
     case "string":
       return JSON.stringify(value);
@@ -171,7 +176,8 @@ function encodeValue(value: unknown, path: string, depth: number, ancestors: Set
     return value.text;
   }
   if (json.isRawJSON(value)) {
-    return value.rawJSON;
+    // UTF-8 cannot carry an unpaired surrogate, so a string that holds one goes out with an escape.
+    return value.rawJSON.isWellFormed() ? value.rawJSON : JSON.stringify(JSON.parse(value.rawJSON));
   }
   if (depth > MAX_DEPTH) {
     throw unsendable(path, `would nest the request body more than ${MAX_DEPTH} levels deep`);
@@ -199,25 +205,24 @@ function encodeContainer(value: object, path: string, depth: number, ancestors: 
     }
     return `[${items.join(",")}]`;
   }
-  const toJSON: unknown = (value as { toJSON?: unknown }).toJSON;
-  if (typeof toJSON === "function") {
-    // What JSON.stringify does with a Date: write what toJSON returns.
-    return encodeValue(toJSON.call(value), path, depth + 1, ancestors);
-  }
   const prototype: unknown = Object.getPrototypeOf(value);
   if (prototype !== Object.prototype && prototype !== null) {
     const name = (value as { constructor?: { name?: unknown } }).constructor?.name;
     const kind = typeof name === "string" && CLASS_NAME.test(name) ? `a ${name}` : "an object that is not plain";
     throw unsendable(path, `is ${kind}, which JSON cannot carry as written`);
   }
-  const entries: string[] = [];
-  for (const [key, item] of Object.entries(value)) {
-    if (item === undefined) {
-      continue;
-    }
-    entries.push(`${JSON.stringify(key)}:${encodeValue(item, `${path}.${key}`, depth + 1, ancestors)}`);
-  }
-  return `{${entries.join(",")}}`;
+  return encodeEntries(value, path, depth + 1, ancestors);
+}
+
+/** Whether JSON.stringify would write what the value's toJSON method returns in its place. */
+function hasToJSON(value: unknown): value is { toJSON(): unknown } {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value) &&
+    !(value instanceof Decimal) &&
+    typeof (value as { readonly toJSON?: unknown }).toJSON === "function"
+  );
 }
 
 /**
