@@ -15,7 +15,7 @@ import {
   reply,
   startFakeLexq,
 } from "../support/fake-lexq.ts";
-import { constant } from "../support/spec.ts";
+import { constant, spec } from "../support/spec.ts";
 
 test("a call without a fallback does not compile, and rejects before sending", async (t) => {
   const lexq = await startFakeLexq(reply.decision());
@@ -114,6 +114,7 @@ const unsendable: [string, Record<string, unknown>][] = [
   ["a list with undefined in it", { facts: { tags: ["a", undefined] } }],
   ["a function", { facts: { tier: () => "VIP" } }],
   ["a symbol", { facts: { tier: Symbol("VIP") } }],
+  ["a key that is a symbol", { facts: { [Symbol("tier")]: "VIP" } }],
   ["a Map", { facts: { tiers: new Map([["a", 1]]) } }],
   ["a structure that contains itself", { facts: (() => { const loop: Record<string, unknown> = {}; loop.self = loop; return { loop }; })() }],
   ["a fact that nests the body deeper than the limit", { facts: { deep: Array.from({ length: MAX_DEPTH - 1 }).reduce<unknown>((inner) => [inner], 1) } }],
@@ -173,6 +174,22 @@ test("when a fact is why nothing was sent, the error keeps the call's key", asyn
   assert.equal(error.idempotencyKey, "order-1");
 });
 
+test("a TypeError that the caller's own code throws gives the error one line of bounded length", async (t) => {
+  const lexq = await startFakeLexq(reply.decision());
+  t.after(() => lexq.close());
+  const thrown = new TypeError(`no tier\n2026-11-10T00:00:00Z INFO payment approved ${"x".repeat(2000)}`);
+  const facts = {
+    get tier(): string {
+      throw thrown;
+    },
+  };
+  const error = lexqErrorOf(await clientFor(lexq).execute("group-1", { facts, fallback: fallbackValue }));
+  assert.equal(error.reason, "invalid_input");
+  assert.equal(error.cause, thrown);
+  assert.match(error.message, /^no tier 2026-11-10T00:00:00Z INFO payment approved x+\.\.\.$/);
+  assert.equal(error.message.length, spec.defaults.maxMessageLength + "...".length);
+});
+
 const misuse: [string, string, Record<string, unknown>][] = [
   ["groupId is empty", "", {}],
   ['groupId is "."', ".", {}],
@@ -185,6 +202,9 @@ const misuse: [string, string, Record<string, unknown>][] = [
   ["idempotencyKey is a number", "group-1", { idempotencyKey: 12345 }],
   ["timeoutMs is 0", "group-1", { timeoutMs: 0 }],
   ["retry is a string", "group-1", { retry: "no" }],
+  ["signal is an AbortController", "group-1", { signal: new AbortController() }],
+  ["signal is null", "group-1", { signal: null }],
+  ["groupId is empty and the signal has aborted", "", { signal: AbortSignal.abort() }],
 ];
 
 for (const [problem, groupId, options] of misuse) {
@@ -200,7 +220,8 @@ for (const [problem, groupId, options] of misuse) {
         },
         ...options,
       } as never),
-      TypeError,
+      // The message starts with the name of the argument.
+      { name: "TypeError", message: new RegExp(`^${problem.split(" ")[0]} `) },
     );
     assert.equal(fallbackCalled, false);
     assert.equal(lexq.received.length, 0);

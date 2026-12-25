@@ -1,12 +1,13 @@
 // spec/SPEC.md, Wire: sending a request.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { createServer, type AddressInfo, type Socket } from "node:net";
+import https from "node:https";
+import net, { type NetConnectOpts } from "node:net";
 import { inspect } from "node:util";
 import { test } from "node:test";
-import { LexqClient } from "../../src/index.ts";
+import type { TLSSocket } from "node:tls";
+import { Decimal, LexqClient } from "../../src/index.ts";
 import {
-  DECISION_DATA,
   TEST_API_KEY,
   closedPort,
   clientFor,
@@ -16,20 +17,26 @@ import {
   reply,
   startFakeLexq,
 } from "../support/fake-lexq.ts";
+import { identityFor, listen, trust } from "../support/network.ts";
 import { spec } from "../support/spec.ts";
 
 test("without baseUrl, the client calls the base URL in spec/values.json", async (t) => {
-  const urls: string[] = [];
-  // fetch is replaced for this test only, so nothing reaches the network.
-  t.mock.method(globalThis, "fetch", async (input: string | URL | Request) => {
-    urls.push(String(input));
-    return new Response(`{"result":"SUCCESS","data":${DECISION_DATA}}`, {
-      status: 200,
-      headers: { "content-type": "application/json" },
-    });
+  const { hostname } = new URL(spec.defaults.baseUrl);
+  const identity = identityFor(hostname);
+  trust(t, identity.cert);
+  const reached: unknown[] = [];
+  const port = await listen(t, https.createServer(identity, (request, response) => {
+    reached.push((request.socket as TLSSocket).servername, `https://${request.headers.host}${request.url}`);
+    reply.decision()(response, undefined as never);
+  }));
+  // net.connect leads to the fake server for this test only, so nothing leaves this machine.
+  const { connect } = net;
+  t.mock.method(net, "connect", (options: NetConnectOpts) => {
+    reached.push((options as net.TcpNetConnectOpts).host, (options as net.TcpNetConnectOpts).port);
+    return connect({ port, host: "127.0.0.1" });
   });
   decisionOf(await new LexqClient({ apiKey: TEST_API_KEY }).execute("group-1", { facts: {}, fallback: fallbackValue }));
-  assert.deepEqual(urls, [`${spec.defaults.baseUrl}/api/v1/execution/groups/group-1`]);
+  assert.deepEqual(reached, [hostname, 443, hostname, `${spec.defaults.baseUrl}/api/v1/execution/groups/group-1`]);
 });
 
 test("the request is a JSON POST to the group, with the key in x-api-key and no Authorization", async (t) => {
@@ -58,7 +65,9 @@ test("the group ID is encoded into one path segment", async (t) => {
   const lexq = await startFakeLexq(reply.error(404, "P-001"));
   t.after(() => lexq.close());
   await clientFor(lexq).execute("../../partners/groups?x=1#y", { facts: {}, fallback: fallbackValue });
+  await clientFor(lexq).execute("group 1", { facts: {}, fallback: fallbackValue });
   assert.equal(lexq.received[0]?.path, "/api/v1/execution/groups/..%2F..%2Fpartners%2Fgroups%3Fx%3D1%23y");
+  assert.equal(lexq.received[1]?.path, "/api/v1/execution/groups/group%201");
 });
 
 test("a path in baseUrl is kept in front of the API path", async (t) => {
@@ -144,11 +153,24 @@ function withGlobals(globals: Readonly<Record<string, unknown>>, body: () => und
 
 const startClient = () => new LexqClient({ apiKey: TEST_API_KEY });
 
+// What the process package's browser.js gives a page. Some bundlers put it into every page.
+const browserProcess = { title: "browser", browser: true, env: {}, argv: [], version: "", versions: {} };
+// What the window of an Electron app has when it lets its page use Node.js.
+const electronProcess = { getBuiltinModule() {}, platform: "darwin", versions: { node: "22.12.0", electron: "33.2.0" } };
+
 test("the constructor throws in a web page, where window and document exist", () => {
-  withGlobals({ window: {}, document: {} }, () => {
-    assert.throws(startClient, /^Error: LexqClient runs on a server only: in a web page, the API key would reach every visitor$/);
-  });
+  for (const page of [undefined, browserProcess, electronProcess]) {
+    withGlobals({ window: {}, document: {}, process: page }, () => {
+      assert.throws(startClient, /^Error: LexqClient runs on a server only: in a web page, the API key would reach every visitor$/);
+    });
+  }
   assert.doesNotThrow(startClient);
+});
+
+test("the constructor does not throw on a server that defines window and document to render pages", () => {
+  withGlobals({ window: {}, document: {} }, () => {
+    assert.doesNotThrow(startClient);
+  });
 });
 
 test("the constructor does not throw where document exists without window", () => {
@@ -164,17 +186,17 @@ test("the constructor throws in a worker that a web page starts, where importScr
   assert.doesNotThrow(startClient);
 });
 
-test("the constructor throws in a worker that a web page starts, where process has no versions.node, as in the process package's browser.js", () => {
-  const browserProcess = { title: "browser", browser: true, env: {}, argv: [], version: "", versions: {} };
-  withGlobals({ self: globalThis, importScripts() {}, process: browserProcess }, () => {
-    assert.throws(startClient, /^Error: LexqClient runs on a server only: in a worker that a web page starts, the API key would reach every visitor to the page$/);
-  });
+test("the constructor throws in a worker that a web page starts, whatever process the page's code defines", () => {
+  for (const defined of [browserProcess, { ...browserProcess, versions: { node: "22.12.0" } }, electronProcess]) {
+    withGlobals({ self: globalThis, importScripts() {}, process: defined }, () => {
+      assert.throws(startClient, /^Error: LexqClient runs on a server only: in a worker that a web page starts, the API key would reach every visitor to the page$/);
+    });
+  }
   assert.doesNotThrow(startClient);
 });
 
-test("the constructor does not throw in a worker with importScripts and process.versions.node, as in a worker that the web-worker package starts in Node.js", () => {
+test("the constructor does not throw in a worker of Node.js that has importScripts, as one that the web-worker package starts", () => {
   withGlobals({ self: globalThis, importScripts() {} }, () => {
-    assert.equal(typeof process.versions.node, "string");
     assert.doesNotThrow(startClient);
   });
 });
@@ -185,9 +207,17 @@ test("the constructor throws in a React Native app, where navigator.product is R
   // no document.
   const reactNativeProcess = { env: { NODE_ENV: "production" } };
   withGlobals({ window: globalThis, self: globalThis, process: reactNativeProcess, navigator: { product: "ReactNative" } }, () => {
-    assert.throws(startClient, /^Error: LexqClient runs on a server only: in a React Native app, the API key would reach every user of the app$/);
+    assert.throws(startClient, /^Error: LexqClient runs on a server only: in a mobile app, the API key would reach every user of the app$/);
   });
   assert.doesNotThrow(startClient);
+});
+
+test("the constructor throws where Node.js runs on a phone", () => {
+  for (const platform of ["android", "ios"]) {
+    withGlobals({ process: { getBuiltinModule() {}, platform, versions: { node: "22.12.0" } } }, () => {
+      assert.throws(startClient, /^Error: LexqClient runs on a server only: in a mobile app, the API key would reach every user of the app$/);
+    });
+  }
 });
 
 test("the constructor does not throw where navigator.product is not ReactNative", () => {
@@ -281,22 +311,7 @@ test("an error never carries a fact value", async (t) => {
 test("an error never carries a response body", async (t) => {
   const marker = "body-marker-5d1c";
   // What comes back is not HTTP, so the call ends with the reason `connection`.
-  const sockets = new Set<Socket>();
-  const notHttp = createServer((socket) => {
-    sockets.add(socket);
-    socket.on("error", () => {});
-    socket.end(`NOT HTTP ${marker}\r\n\r\n`);
-  });
-  await new Promise<void>((resolve) => notHttp.listen(0, "127.0.0.1", resolve));
-  t.after(() => {
-    // fetch does not close its end of the connection right away, and `close` waits for every
-    // connection to end.
-    for (const socket of sockets) {
-      socket.destroy();
-    }
-    return new Promise<void>((resolve) => notHttp.close(() => resolve()));
-  });
-  const { port } = notHttp.address() as AddressInfo;
+  const port = await listen(t, net.createServer((socket) => socket.end(`NOT HTTP ${marker}\r\n\r\n`)));
   // What comes back is HTTP but not JSON, so the call ends with the reason `response`.
   const lexq = await startFakeLexq(reply.text(502, `<html>${marker}</html>`));
   t.after(() => lexq.close());

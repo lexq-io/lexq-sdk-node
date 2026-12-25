@@ -12,6 +12,7 @@ import {
   lexqErrorOf,
   reply,
   startFakeLexq,
+  type Responder,
 } from "../support/fake-lexq.ts";
 import { spec } from "../support/spec.ts";
 
@@ -100,6 +101,21 @@ test("each attempt has its own timeout, so an attempt that hangs leaves time for
   const decision = decisionOf(await client.execute("group-1", { facts: {}, timeoutMs: 2000, fallback: fallbackValue }));
   assert.equal(decision.traceId, "trace-1");
   assert.equal(lexq.received.length, 2);
+});
+
+test("an attempt's timeout covers the whole answer, so one that stops halfway leaves time for another", async (t) => {
+  const halfway: Responder = (response) => {
+    response.writeHead(200, { "content-type": "application/json" });
+    response.write('{"result":"SUCCESS",');
+  };
+  const lexq = await startFakeLexq(halfway, reply.decision(), halfway);
+  t.after(() => lexq.close());
+  const client = clientFor(lexq, { attemptTimeoutMs: 150 });
+  decisionOf(await client.execute("group-1", { facts: {}, timeoutMs: 2000, fallback: fallbackValue }));
+  const error = lexqErrorOf(await client.execute("group-1", { facts: {}, timeoutMs: 100, fallback: fallbackValue }));
+  assert.equal(error.reason, "deadline");
+  assert.equal(error.attempts[0]?.outcome, "timeout");
+  assert.equal(error.attempts[0]?.status, undefined);
 });
 
 test("an attempt's timeout is cut to the time left before the deadline", async (t) => {
